@@ -1,0 +1,1092 @@
+import Darwin
+import Foundation
+import Testing
+@testable import FileSearchCore
+
+@Suite(.serialized)
+struct FileIndexTests {
+    private let files = FileManager.default
+
+    @Test func testMigratesLegacyDataDirectoryAfterItsWriterCloses() async throws {
+        let fixture = try Fixture()
+        let support = try fixture.directory("Application Support", under: fixture.base)
+        let legacy = try fixture.directory("FileLens", under: support)
+        let oldDatabase = legacy.appendingPathComponent(IndexDataDirectory.databaseName)
+        let configFilename = "index-config.json"
+        let config = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["node_modules"]}"#.utf8)
+        try config.write(to: legacy.appendingPathComponent(configFilename))
+        try Data("Migration body marker".utf8).write(to: fixture.root.appendingPathComponent("migrated.txt"))
+
+        let running = FileIndex(database: oldDatabase)
+        try await running.start(defaultRoots: [fixture.root])
+        try await running.indexContents()
+        #expect(throws: IndexFailure.self) { try IndexDataDirectory.prepare(in: support) }
+        #expect(files.fileExists(atPath: oldDatabase.path))
+        await running.stop()
+
+        let moved = try IndexDataDirectory.prepare(in: support)
+        #expect(moved.lastPathComponent == "everything_mac")
+        #expect(!files.fileExists(atPath: legacy.path))
+        #expect(try Data(contentsOf: moved.appendingPathComponent(configFilename)) == config)
+        #expect(try IndexDataDirectory.prepare(in: support) == moved)
+        let restarted = FileIndex(database: moved.appendingPathComponent(IndexDataDirectory.databaseName))
+        try await restarted.start()
+        #expect(try restarted.search("migrated").results.map(\.name) == ["migrated.txt"])
+        #expect(try restarted.search("migration body marker", searchContents: true).results.map(\.name) == ["migrated.txt"])
+        await restarted.stop()
+    }
+
+    @Test func testExistingDataDirectoryTakesPrecedenceOverLegacy() throws {
+        let fixture = try Fixture()
+        let legacy = try fixture.directory("FileLens")
+        let current = try fixture.directory("everything_mac")
+        let filename = "index-config.json"
+        try Data("old".utf8).write(to: legacy.appendingPathComponent(filename))
+        try Data("new".utf8).write(to: current.appendingPathComponent(filename))
+        #expect(try IndexDataDirectory.prepare(in: fixture.root) == current)
+        #expect(try String(contentsOf: current.appendingPathComponent(filename), encoding: .utf8) == "new")
+        #expect(try String(contentsOf: legacy.appendingPathComponent(filename), encoding: .utf8) == "old")
+    }
+
+    @Test func testNamesPathsLinksAndPagination() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("项目 A")
+        try fixture.write("年度报表.PDF", in: folder)
+        try fixture.write("报表.txt")
+        try fixture.write(".hidden")
+        try fixture.write("Cafe\u{301}-notes.txt")
+        let alias = fixture.root.appendingPathComponent("报表-copy.PDF")
+        try files.linkItem(at: folder.appendingPathComponent("年度报表.PDF"), to: alias)
+        let target = try fixture.directory("outside", under: fixture.base)
+        try fixture.write("outside-marker.txt", in: target)
+        try files.createSymbolicLink(at: fixture.root.appendingPathComponent("linked-folder"), withDestinationURL: target)
+
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        try await index.addRoot(fixture.root)
+
+        #expect(Set(try index.search("报表 ext:pdf").results.map(\.name)) == ["年度报表.PDF", "报表-copy.PDF"])
+        #expect(try index.search("度报表").results.map(\.name) == ["年度报表.PDF"])
+        #expect(try index.search(".hidden").results.isEmpty)
+        #expect(try index.search(".hidden", showHidden: true).results.map(\.name) == [".hidden"])
+        #expect(try index.search("CAFÉ").results.count == 1)
+        #expect(try index.search("path:\"\(folder.path)\" ext:pdf").results.map(\.name) == ["年度报表.PDF"])
+        #expect(try index.search("linked-folder").results.first?.kind == .symlink)
+        #expect(try index.search("outside-marker").results.isEmpty)
+
+        let all = try index.search("").results
+        var page = try index.search("", limit: 2)
+        var pageIDs = page.results.map(\.id)
+        while let cursor = page.next {
+            page = try index.search("", after: cursor, limit: 2)
+            pageIDs.append(contentsOf: page.results.map(\.id))
+        }
+        #expect(pageIDs == all.map(\.id))
+    }
+
+    @Test func testEventsConvergeAfterAddMoveAndDelete() async throws {
+        let fixture = try Fixture()
+        let source = try fixture.directory("source")
+        let destination = try fixture.directory("destination")
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        try await index.addRoot(fixture.root)
+
+        let created = source.appendingPathComponent("created-dir")
+        try fixture.run("/bin/mkdir", created.path)
+        try fixture.run("/usr/bin/touch", created.appendingPathComponent("change-probe.txt").path)
+        let original = try canonicalPath(created.path) + "/change-probe.txt"
+        try await eventually("新增子目录应自动入索引") {
+            try index.search("change-probe").results.map(\.path) == [original]
+        }
+
+        let moved = destination.appendingPathComponent("renamed-dir")
+        try fixture.run("/bin/mv", created.path, moved.path)
+        let current = try canonicalPath(moved.path) + "/change-probe.txt"
+        try await eventually("移动后应只返回新路径") {
+            try index.search("change-probe").results.map(\.path) == [current]
+        }
+
+        try fixture.run("/bin/rm", "-r", moved.path)
+        try await eventually("删除后索引应去掉整个子树") {
+            try index.search("change-probe").results.isEmpty
+        }
+    }
+
+    @Test func testSearchesFullPathsAndPathFragments() async throws {
+        let fixture = try Fixture()
+        let documents = try fixture.directory("工作 项目")
+        let nested = try fixture.directory("年度报表", under: documents)
+        try fixture.write("源数据 2026.csv", in: nested)
+        try fixture.write("源数据 2026.csv")
+        try fixture.write("notes.txt", in: nested)
+        let report = nested.appendingPathComponent("源数据 2026.csv")
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+
+        #expect(try index.search(report.path).results.map(\.path) == [try canonicalPath(report.path)])
+        #expect(try index.search("path:\"工作 项目/年度报表\" ext:csv").results.map(\.path) == [try canonicalPath(report.path)])
+        #expect(try index.search("年度报表/NOTES").results.map(\.name) == ["notes.txt"])
+        #expect(try index.search("path:\"\(documents.path)\" path:年度报表 ext:csv").results.count == 1)
+
+        // Simulate the original database without persisted folder paths.
+        await index.stop()
+        do {
+            let db = try SQLiteConnection(url: fixture.database)
+            try db.execute("DROP TRIGGER folder_paths_insert; DROP TRIGGER folder_paths_delete; DROP TABLE folder_paths;")
+        }
+        let restarted = FileIndex(database: fixture.database)
+        try await restarted.start(defaultRoots: [fixture.root])
+        #expect(try restarted.search("path:年度报表 ext:csv").results.count == 1)
+    }
+
+    @Test func testBootScopesPreferCommonFoldersAndApplyConfiguration() async throws {
+        let fixture = try Fixture()
+        let general = try fixture.directory("a-general", under: fixture.base)
+        let preferred = try fixture.directory("z-preferred", under: fixture.base)
+        let tmp = try fixture.directory("everything-ignore.abc", under: general)
+        try fixture.write("disk-priority.txt", in: preferred)
+        try fixture.write("disk-general.txt", in: general)
+        try fixture.write("disk-config-ignored.txt", in: tmp)
+        let configURL = fixture.database.deletingLastPathComponent().appendingPathComponent("index-config.json")
+        let defaults = try IndexConfiguration.load(at: configURL)
+        #expect(defaults.indexWholeDisk)
+        #expect(defaults.ignoredPaths.contains("/private/tmp/everything-ignore.*"))
+        #expect(Set(["/Applications", "/opt/homebrew", "/Library/Developer/CommandLineTools", "~/.m2", "~/.cache"])
+            .isSubset(of: Set(defaults.ignoredPaths)))
+        #expect(defaults.ignoredDirectoryNames == ["node_modules", ".venv"])
+        #expect(!defaults.priorityFolders.contains("/Applications"))
+        #expect(defaults.priorityFolders.contains("~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/"))
+        var customized = defaults
+        customized.ignoredPaths = [general.path + "/everything-ignore.*"]
+        try JSONEncoder().encode(customized).write(to: configURL)
+        let config = try IndexConfiguration.load(at: configURL)
+
+        let progress = CapturedProgress()
+        let index = FileIndex(database: fixture.database) { progress.append($0.progress) }
+        try await index.start(defaultRoots: [preferred], diskRoots: [general], ignoredPaths: config.ignoredPaths)
+        #expect(progress.records.first(where: { $0.completedScopes == 1 })?.currentPath == (try canonicalPath(preferred.path)))
+        #expect(Set(try index.search("disk-").results.map(\.name)) == ["disk-priority.txt", "disk-general.txt"])
+        await index.stop()
+
+        let changed = FileIndex(database: fixture.database)
+        try await changed.start(defaultRoots: [preferred], diskRoots: [general])
+        #expect(try changed.search("disk-config-ignored").results.count == 1)
+        await changed.stop()
+
+        let disabled = FileIndex(database: fixture.database)
+        try await disabled.start(defaultRoots: [preferred])
+        #expect(try disabled.search("disk-").results.map(\.name) == ["disk-priority.txt"])
+    }
+
+    @Test func testChangingPriorityFoldersWritesOnlyTheirSettingAndUpdatesScanOrder() async throws {
+        let fixture = try Fixture()
+        let first = fixture.root
+        let second = try fixture.directory("second", under: fixture.base)
+        let ignored = try fixture.directory("ignored", under: fixture.base)
+        try fixture.write("first-priority-probe.txt", in: first)
+        try fixture.write("second-priority-probe.txt", in: second)
+        try fixture.write("ignored-priority-probe.txt", in: ignored)
+        let configURL = fixture.base.appendingPathComponent("index-config.json")
+        let original = [first.path]
+        let settings: [String: Any] = [
+            "indexWholeDisk": false, "ignoredPaths": [ignored.path], "priorityFolders": original,
+            "unrelated": ["keep": true],
+        ]
+        try JSONSerialization.data(withJSONObject: settings).write(to: configURL)
+
+        let progress = CapturedProgress()
+        let index = FileIndex(database: fixture.database, configuration: configURL) { progress.append($0.progress) }
+        try await index.start(defaultRoots: [first], ignoredPaths: [ignored.path])
+        let updated = [second.path, ignored.path, first.path]
+        try await index.setPriorityFolders(updated, replacing: original)
+        let configuration = try IndexConfiguration.load(at: configURL)
+        #expect(configuration.priorityFolders == updated)
+        #expect(configuration.ignoredPaths == [ignored.path])
+        let rawSettings = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
+        #expect((rawSettings?["unrelated"] as? [String: Bool])?["keep"] == true)
+        #expect(Set(try index.search("", priorityFoldersWhenEmpty: configuration.priorityURLs()).results.map(\.name))
+            == ["first-priority-probe.txt", "second-priority-probe.txt"])
+
+        let previousCount = progress.records.count
+        try await index.rebuild()
+        let firstCompleted = progress.records.dropFirst(previousCount).first { $0.completedScopes == 1 }
+        #expect(firstCompleted?.currentPath == (try canonicalPath(second.path)))
+        await #expect(throws: IndexFailure.self) { try await index.setPriorityFolders([], replacing: original) }
+
+        try await index.setPriorityFolders([second.path], replacing: updated)
+        let reduced = try IndexConfiguration.load(at: configURL)
+        #expect(try index.search("", priorityFoldersWhenEmpty: reduced.priorityURLs()).results.map(\.name)
+            == ["second-priority-probe.txt"])
+        #expect(try index.search("first-priority-probe").results.count == 1)
+    }
+
+    @Test func testReconcilerFinishesEachBranchBeforeTheNextSibling() throws {
+        let fixture = try Fixture()
+        let left = try fixture.directory("left")
+        let right = try fixture.directory("right")
+        let leftChild = try fixture.directory("child", under: left)
+        let rightChild = try fixture.directory("child", under: right)
+        try files.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let store = try IndexStore(url: fixture.database)
+        let folder = try canonicalPath(fixture.root.path)
+        let root = try store.createRoot(folder)
+        let scanner = DirectoryReconciler(store: store, root: root, location: try RootLocation(path: folder),
+                                          excluded: "", ignored: [], configuration: IndexExclusions())
+        var scanned: [String] = []
+        try scanner.reconcile(IndexedDirectory(id: store.rootEntry(root), path: folder, recursive: true, hidden: false)) {
+            path, _, _ in scanned.append(path)
+        }
+        #expect(scanned.first == folder)
+        #expect(Set(scanned.dropFirst().enumerated().filter { $0.offset.isMultiple(of: 2) }.map(\.element))
+            == [try canonicalPath(left.path), try canonicalPath(right.path)])
+        #expect(Set(scanned.dropFirst().enumerated().filter { !$0.offset.isMultiple(of: 2) }.map(\.element))
+            == [try canonicalPath(leftChild.path), try canonicalPath(rightChild.path)])
+    }
+
+    @Test func testCheckpointedScansFinishPriorityFoldersBeforeDepthFirstTraversal() async throws {
+        let fixture = try Fixture()
+        let priority = try fixture.directory("priority")
+        let nested = try fixture.directory("nested", under: priority)
+        let left = try fixture.directory("left")
+        let leftChild = try fixture.directory("child", under: left)
+        let right = try fixture.directory("right")
+        let rightChild = try fixture.directory("child", under: right)
+        let branches = try [(left, leftChild), (right, rightChild)].map {
+            (try canonicalPath($0.0.path), try canonicalPath($0.1.path))
+        }
+        let first = try [priority, nested, fixture.root].map { try canonicalPath($0.path) }
+        try files.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let store = try IndexStore(url: fixture.database)
+        try store.database.execute("""
+            CREATE TABLE test_scan_visits (path TEXT);
+            CREATE TRIGGER test_scan_visit AFTER DELETE ON pending_directories
+            BEGIN INSERT INTO test_scan_visits(path) VALUES (old.path); END;
+            """)
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [priority], diskRoots: [fixture.root])
+
+        func scanOrder() throws -> [String] {
+            let rows = try store.database.prepare("SELECT path FROM test_scan_visits ORDER BY rowid")
+            var paths: [String] = []
+            while try rows.step() { paths.append(rows.text(0)) }
+            return paths
+        }
+        for rebuilding in [false, true] {
+            if rebuilding {
+                try store.database.execute("DELETE FROM test_scan_visits")
+                try await index.rebuild()
+            }
+            let paths = try scanOrder()
+            #expect(Array(paths.prefix(first.count)) == first)
+            for (parent, child) in branches {
+                let offset = try #require(paths.firstIndex(of: parent))
+                #expect(paths.dropFirst(offset + 1).first == child)
+            }
+        }
+    }
+
+    @Test func testIndexedFolderTreeShowsThreeLevelsAndCommittedScanWork() throws {
+        let fixture = try Fixture()
+        try files.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let store = try IndexStore(url: fixture.database)
+        let root = try store.createRoot("/")
+        try store.updateRoot(root, volume: nil, inode: nil, event: nil, available: true, warning: nil)
+
+        func insertFolder(_ name: String, under parent: Int64, hidden: Bool = false) throws -> Int64 {
+            try store.insert(DirectoryEntry(name: name, kind: .directory, inode: 0, hidden: hidden),
+                             parent: parent, root: root)
+        }
+        let top = try insertFolder("Workspace", under: store.rootEntry(root))
+        let second = try insertFolder("team", under: top)
+        let third = try insertFolder("project", under: second)
+        _ = try insertFolder("fourth-level", under: third)
+        _ = try insertFolder(".hidden", under: top, hidden: true)
+        let blocked = try insertFolder("blocked", under: top)
+        try store.block(blocked, true)
+        _ = try insertFolder("behind-block", under: blocked)
+        _ = try store.insert(DirectoryEntry(name: "report.txt", kind: .file, inode: 0, hidden: false),
+                             parent: top, root: root)
+
+        let deep = try store.createRoot("/Volumes/External/Work/Deep")
+        try store.updateRoot(deep, volume: nil, inode: nil, event: nil, available: true, warning: nil)
+        _ = try store.createRoot("/Unavailable")
+        let partial = try store.createRoot("/Scanning")
+        let partialEntry = try store.rootEntry(partial)
+        try store.beginScan(partial, at: IndexedDirectory(id: partialEntry, path: "/Scanning", recursive: true,
+                                                         hidden: false), searchable: true)
+        let pending = try store.insert(DirectoryEntry(name: "pending", kind: .directory, inode: 0, hidden: false),
+                                       parent: partialEntry, root: partial)
+        try store.enqueueDirectories([IndexedDirectory(id: pending, path: "/Scanning/pending", recursive: true,
+                                                       hidden: false)], in: partial)
+        try store.consumeDirectory(partialEntry)
+
+        func flattenedPaths(_ folders: [IndexedFolder]) -> [String] {
+            folders.flatMap { [$0.path] + flattenedPaths($0.children ?? []) }
+        }
+        let index = FileIndex(database: fixture.database)
+        #expect(try flattenedPaths(index.indexedFolders()) == [
+            "/Scanning", "/Volumes", "/Volumes/External", "/Volumes/External/Work",
+            "/Workspace", "/Workspace/team", "/Workspace/team/project",
+        ])
+        #expect(try flattenedPaths(index.indexedFolders(showHidden: true)).contains("/Workspace/.hidden"))
+        try store.consumeDirectory(pending)
+        #expect(try flattenedPaths(index.indexedFolders()).contains("/Scanning/pending"))
+    }
+
+    @Test func testContentIndexRequiresAndHonorsExplicitRun() async throws {
+        let fixture = try Fixture()
+        let selected = try fixture.directory("selected")
+        let elsewhere = try fixture.directory("elsewhere")
+        try Data("Manual marker".utf8).write(to: selected.appendingPathComponent("first.txt"))
+        try Data("Manual marker".utf8).write(to: elsewhere.appendingPathComponent("second.txt"))
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+
+        #expect(try index.search("manual marker", searchContents: true).results.isEmpty)
+        try await index.indexContents(in: selected)
+        #expect(try index.search("manual marker", searchContents: true).results.map(\.name) == ["first.txt"])
+        try await index.indexContents()
+        #expect(Set(try index.search("manual marker", searchContents: true).results.map(\.name)) == ["first.txt", "second.txt"])
+    }
+
+    @Test func testSizeDateAndNameSortingAcrossPages() async throws {
+        let fixture = try Fixture()
+        let filesByName: [(name: String, bytes: Int, date: Double)] = [
+            ("sort-a.txt", 9, 1_700_000_300), ("sort-b.txt", 2, 1_700_000_100),
+            ("sort-c.txt", 2, 1_700_000_200), ("sort-d.txt", 0, 1_700_000_100),
+        ]
+        for file in filesByName {
+            let url = fixture.root.appendingPathComponent(file.name)
+            try Data(repeating: 65, count: file.bytes).write(to: url)
+            try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: file.date)], ofItemAtPath: url.path)
+        }
+        for name in ["sort-dir-a", "sort-dir-b"] {
+            let folder = try fixture.directory(name)
+            try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_400)], ofItemAtPath: folder.path)
+        }
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+
+        let cases: [(field: SearchOrdering.Field, ascending: Bool, names: [String])] = [
+            (.name, false, ["dir-b", "dir-a", "d.txt", "c.txt", "b.txt", "a.txt"]),
+            (.size, true, ["d.txt", "b.txt", "c.txt", "a.txt", "dir-a", "dir-b"]),
+            (.size, false, ["a.txt", "c.txt", "b.txt", "d.txt", "dir-b", "dir-a"]),
+            (.modified, true, ["b.txt", "d.txt", "c.txt", "a.txt", "dir-a", "dir-b"]),
+            (.modified, false, ["dir-b", "dir-a", "a.txt", "c.txt", "d.txt", "b.txt"]),
+        ]
+        for item in cases {
+            let ordering = SearchOrdering(field: item.field, ascending: item.ascending)
+            var cursor: SearchCursor?
+            var collected: [SearchResult] = []
+            for _ in 0...item.names.count {
+                let page = try index.search("sort-", ordering: ordering, after: cursor, limit: 1)
+                collected.append(contentsOf: page.results)
+                guard let next = page.next else { break }
+                cursor = next
+            }
+            #expect(collected.map(\.name) == item.names.map { "sort-" + $0 })
+            for file in filesByName {
+                let match = try #require(collected.first { $0.name == file.name })
+                #expect(match.sizeBytes == Int64(file.bytes))
+                #expect(match.modificationDate == Date(timeIntervalSince1970: file.date))
+            }
+            #expect(collected.filter { $0.kind == .directory }.allSatisfy { $0.sizeBytes == nil })
+        }
+    }
+
+    @Test func testExistingFileRefreshesSizeAndModificationTimeAfterAppend() async throws {
+        let fixture = try Fixture()
+        let url = fixture.root.appendingPathComponent("metadata-probe.txt")
+        try Data("ab".utf8).write(to: url)
+        let originalDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try files.setAttributes([.modificationDate: originalDate], ofItemAtPath: url.path)
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        let entry = try #require(try index.search("metadata-probe").results.first)
+        #expect(entry.sizeBytes == 2)
+        #expect(entry.modificationDate == originalDate)
+
+        try fixture.run("/bin/sh", "-c", "printf 'more' >> \"$1\"", "append", url.path)
+        try await eventually("原地追加后，同一条目应显示新的字节数和修改时间") {
+            let result = try index.search("metadata-probe").results.first
+            return result?.id == entry.id && result?.sizeBytes == 6
+                && (result?.modificationDate ?? .distantPast) > originalDate
+        }
+    }
+
+    @Test func testRecentlyAccessedSortUsesAtimeAndPersistsSuccessfulOpen() async throws {
+        let fixture = try Fixture()
+        let olderPath = fixture.root.appendingPathComponent("recent-a.txt").path
+        let newerPath = fixture.root.appendingPathComponent("recent-b.txt").path
+        try fixture.write("recent-a.txt")
+        try fixture.write("recent-b.txt")
+        _ = try fixture.directory("recent-folder")
+        try #require(utimensat(AT_FDCWD, olderPath, [
+            timespec(tv_sec: 1_700_000_100, tv_nsec: 0), timespec(tv_sec: 1_700_000_400, tv_nsec: 0),
+        ], 0) == 0)
+        try #require(utimensat(AT_FDCWD, newerPath, [
+            timespec(tv_sec: 1_700_000_200, tv_nsec: 0), timespec(tv_sec: 1_700_000_300, tv_nsec: 0),
+        ], 0) == 0)
+
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        let initial = try index.search("recent-", limit: 1)
+        #expect(initial.results.map(\.name) == ["recent-b.txt"])
+        #expect(initial.results.first?.lastAccessDate == Date(timeIntervalSince1970: 1_700_000_200))
+        let cursor = try #require(initial.next)
+        let older = try #require(try index.search("recent-", after: cursor, limit: 1).results.first)
+        #expect(older.name == "recent-a.txt")
+
+        let openedAt = Date(timeIntervalSince1970: 1_700_010_000)
+        try await index.recordOpen(older.id, at: openedAt)
+        #expect(try index.search("recent-").results.map(\.name) == ["recent-a.txt", "recent-b.txt", "recent-folder"])
+        try await index.rebuild()
+        await index.stop()
+
+        let restarted = FileIndex(database: fixture.database)
+        try await restarted.start()
+        let first = try #require(try restarted.search("recent-").results.first)
+        #expect(first.id == older.id)
+        #expect(first.lastAccessDate == openedAt)
+    }
+
+    @Test func testBlankSearchShowsPriorityFilesAcrossFoldersInRecentOrder() async throws {
+        let fixture = try Fixture()
+        let documents = try fixture.directory("documents")
+        let nested = try fixture.directory("nested", under: documents)
+        let downloads = try fixture.directory("downloads", under: fixture.base)
+        for (folder, name, access) in [
+            (documents, "older.txt", 1_700_000_100),
+            (downloads, "middle.txt", 1_700_000_200),
+            (nested, "recent.txt", 1_700_000_300),
+            (nested, ".hidden.txt", 1_700_000_400),
+            (fixture.root, "outside.txt", 1_700_000_500),
+        ] {
+            try fixture.write(name, in: folder)
+            let path = folder.appendingPathComponent(name).path
+            try #require(utimensat(AT_FDCWD, path, [
+                timespec(tv_sec: access, tv_nsec: 0), timespec(tv_sec: 1_700_000_600, tv_nsec: 0),
+            ], 0) == 0)
+        }
+
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [documents, downloads], diskRoots: [fixture.root])
+        let priorities = [documents, nested, downloads]
+        let first = try index.search("", priorityFoldersWhenEmpty: priorities, limit: 1)
+        #expect(first.results.map(\.name) == ["recent.txt"])
+        let cursor = try #require(first.next)
+        let rest = try index.search("", priorityFoldersWhenEmpty: priorities, after: cursor)
+        #expect(rest.results.map(\.name) == ["middle.txt", "older.txt"])
+        #expect(rest.next == nil)
+        #expect(try index.search(" \n", showHidden: true, priorityFoldersWhenEmpty: priorities).results.map(\.name)
+            == [".hidden.txt", "recent.txt", "middle.txt", "older.txt"])
+        #expect(try index.search("", priorityFoldersWhenEmpty: []).results.isEmpty)
+        #expect(try index.search("outside", priorityFoldersWhenEmpty: priorities).results.map(\.name) == ["outside.txt"])
+        #expect(try index.search("ext:txt", priorityFoldersWhenEmpty: priorities).results.first?.name == "outside.txt")
+    }
+
+    @Test func testOptInContentSearchIndexesTextAndPDFAndUpdatesWithFileChanges() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("documents")
+        let note = folder.appendingPathComponent("annual-note.md")
+        try Data("年度预算审批通过\nRoadmap Approval".utf8).write(to: note)
+        try Data("隐藏预算文档".utf8).write(to: folder.appendingPathComponent(".private.md"))
+        try samplePDF().write(to: folder.appendingPathComponent("minutes.pdf"))
+        try #require(utimensat(AT_FDCWD, note.path, [
+            timespec(tv_sec: 1_700_000_100, tv_nsec: 0), timespec(tv_sec: 1_700_000_200, tv_nsec: 0),
+        ], 0) == 0)
+        let originalAccess = Date(timeIntervalSince1970: 1_700_000_100)
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        #expect(try index.search("预算", searchContents: true).results.isEmpty)
+
+        try await index.indexContents()
+        #expect(try index.search("预算").results.isEmpty)
+        #expect(try index.search("年度预算", searchContents: true).results.map(\.name) == ["annual-note.md"])
+        #expect(try index.search("预算 path:\"\(folder.path)\" ext:md", searchContents: true).results.map(\.name) == ["annual-note.md"])
+        #expect(try index.search("roadmap approval", searchContents: true).results.map(\.name) == ["annual-note.md"])
+        #expect(try index.search("approved minutes ext:pdf", searchContents: true).results.map(\.name) == ["minutes.pdf"])
+        #expect(try index.search("隐藏预算", showHidden: true, searchContents: true).results.isEmpty)
+        try await index.indexContents(showHidden: true)
+        #expect(try index.search("隐藏预算", showHidden: true, searchContents: true).results.map(\.name) == [".private.md"])
+        #expect(try index.search("隐藏预算", searchContents: true).results.isEmpty)
+
+        try await index.rebuild()
+        #expect(try index.search("annual-note").results.first?.lastAccessDate == originalAccess)
+
+        try fixture.run("/bin/sh", "-c", "printf '%s' \"$1\" > \"$2\"", "replace", "audited forecast", note.path)
+        try await eventually("源文件改写后，旧正文应失效") {
+            try index.search("年度预算", searchContents: true).results.isEmpty
+        }
+        try await index.indexContents()
+        #expect(try index.search("audited forecast", searchContents: true).results.map(\.name) == ["annual-note.md"])
+
+        try files.removeItem(at: note)
+        try await index.rebuild()
+        #expect(try index.search("audited forecast", searchContents: true).results.isEmpty)
+        let store = try IndexStore(url: fixture.database)
+        #expect(try !store.database.prepare("SELECT 1 FROM entry_contents WHERE body LIKE '%audited forecast%'").step())
+    }
+
+    @Test func testHiddenFlagsAndDescendantsCanBeShownButDSStoreIsAlwaysExcluded() async throws {
+        let fixture = try Fixture()
+        let dotFolder = try fixture.directory(".hidden-folder")
+        let flaggedFolder = try fixture.directory("flagged-folder")
+        try fixture.write("dot-probe.txt", in: dotFolder)
+        try fixture.write("flagged-probe.txt", in: flaggedFolder)
+        try fixture.write("finder-probe.txt")
+        try fixture.write("visible-probe.txt")
+        try fixture.write(".DS_Store")
+        let finderFile = fixture.root.appendingPathComponent("finder-probe.txt").path
+        let invisibleFinderInfo = "0000000000000000" + "4000" + String(repeating: "00", count: 22)
+        try fixture.run("/usr/bin/xattr", "-wx", "com.apple.FinderInfo", invisibleFinderInfo, finderFile)
+        try fixture.run("/usr/bin/chflags", "hidden", flaggedFolder.path)
+
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        #expect(try index.search("probe").results.map(\.name) == ["visible-probe.txt"])
+        #expect(try index.search("probe", showHidden: true, ordering: SearchOrdering()).results.map(\.name) == [
+            "dot-probe.txt", "finder-probe.txt", "flagged-probe.txt", "visible-probe.txt",
+        ])
+        #expect(try index.search(".DS_Store", showHidden: true).results.isEmpty)
+
+        try fixture.run("/usr/bin/chflags", "nohidden", flaggedFolder.path)
+        try await eventually("目录取消隐藏后，普通搜索应重新显示后代") {
+            try index.search("flagged-probe").results.map(\.name) == ["flagged-probe.txt"]
+        }
+        try fixture.run("/usr/bin/xattr", "-d", "com.apple.FinderInfo", finderFile)
+        // APFS retains UF_HIDDEN after removing the FinderInfo attribute.
+        try fixture.run("/usr/bin/chflags", "nohidden", finderFile)
+        try await eventually("清除 Finder 隐藏标记后，应恢复普通搜索") {
+            try index.search("finder-probe").results.map(\.name) == ["finder-probe.txt"]
+        }
+    }
+
+    @Test func testLegacyIndexDropsDSStoreAndRefreshesHiddenMetadata() async throws {
+        let fixture = try Fixture()
+        try fixture.write(".DS_Store")
+        try fixture.write(".legacy-probe.txt")
+        try FileManager.default.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            let legacy = try IndexStore(url: fixture.database)
+            let id = try legacy.createRoot(canonicalPath(fixture.root.path))
+            let rootEntry = try legacy.rootEntry(id)
+            _ = try legacy.insert(DirectoryEntry(name: ".DS_Store", kind: .file, inode: 0, hidden: false),
+                                  parent: rootEntry, root: id)
+            try legacy.database.execute("""
+                DROP TRIGGER entry_contents_invalidate;
+                DROP INDEX entries_by_size;
+                DROP INDEX entries_by_modified;
+                DROP INDEX entries_by_accessed;
+                ALTER TABLE entries DROP COLUMN size_bytes;
+                ALTER TABLE entries DROP COLUMN modified_ms;
+                ALTER TABLE entries DROP COLUMN accessed_ms;
+                ALTER TABLE entries DROP COLUMN changed_ms;
+                ALTER TABLE entries DROP COLUMN indexed_read_ms;
+                ALTER TABLE entries DROP COLUMN hidden;
+                """)
+        }
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        #expect(try index.search("legacy-probe").results.isEmpty)
+        let result = try #require(try index.search("legacy-probe", showHidden: true).results.first)
+        #expect(result.name == ".legacy-probe.txt")
+        #expect(result.sizeBytes == 0)
+        #expect(result.modificationDate != nil)
+        #expect(result.lastAccessDate != nil)
+        let store = try IndexStore(url: fixture.database)
+        #expect(try !store.database.prepare("SELECT 1 FROM entries WHERE name = '.DS_Store'").step())
+    }
+
+    @Test func testRelaunchReplaysChangesToPersistedIndex() async throws {
+        let fixture = try Fixture()
+        try fixture.write("before-restart.txt")
+        do {
+            let index = FileIndex(database: fixture.database)
+            try await index.start()
+            try await index.addRoot(fixture.root)
+            let store = try IndexStore(url: fixture.database)
+            try fixture.run("/usr/bin/touch", fixture.root.appendingPathComponent("checkpoint-marker.txt").path)
+            try await eventually("普通事件应在索引事务中写入有效的检查点") {
+                let root = try store.roots().first
+                let indexed = try index.search("checkpoint-marker").results.count == 1
+                return root?.volume != nil && (root?.event ?? 0) > 0 && indexed
+            }
+            await index.stop()
+        }
+
+        try fixture.run("/bin/rm", fixture.root.appendingPathComponent("before-restart.txt").path)
+        try fixture.run("/usr/bin/touch", fixture.root.appendingPathComponent("after-restart.txt").path)
+        let restarted = FileIndex(database: fixture.database)
+        try await restarted.start()
+        try await eventually("重新启动后应看到停机期间的新增和删除") {
+            let names = try restarted.search("restart").results.map(\.name)
+            return names == ["after-restart.txt"]
+        }
+    }
+
+    @Test func testRelaunchReusesCompletedSnapshotWithoutAnEventCheckpoint() async throws {
+        let fixture = try Fixture()
+        try fixture.write("saved-snapshot.txt")
+        let initial = FileIndex(database: fixture.database)
+        try await initial.start(defaultRoots: [fixture.root])
+        await initial.stop()
+        let store = try IndexStore(url: fixture.database)
+        let root = try #require(try store.roots().first)
+        #expect(try store.savedScan(root.id)?.completedAt != nil)
+        try store.updateRoot(root.id, volume: root.volume, inode: root.inode, event: nil, available: true, warning: nil)
+
+        let progress = CapturedProgress()
+        let restarted = FileIndex(database: fixture.database) { progress.append($0.progress) }
+        try await restarted.start()
+        #expect(try restarted.search("saved-snapshot").results.map(\.name) == ["saved-snapshot.txt"])
+        #expect(progress.records.contains { $0.completedScopes == 1 })
+        #expect(progress.records.allSatisfy { $0.scannedItems == 0 })
+    }
+
+    @Test func testRelaunchResumesOnlyPendingDirectories() async throws {
+        let fixture = try Fixture()
+        try fixture.write("saved-at-root.txt")
+        let child = try fixture.directory("nested")
+        try fixture.write("still-to-scan.txt", in: child)
+        let path = try canonicalPath(fixture.root.path)
+        let location = try RootLocation(path: path)
+        let events = try VolumeEvents(location: location)
+        let rootID: Int64
+
+        do {
+            try files.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let store = try IndexStore(url: fixture.database)
+            try store.prepareExclusions([])
+            rootID = try store.createRoot(path)
+            let initial = IndexedDirectory(id: try store.rootEntry(rootID), path: path, recursive: true, hidden: false)
+            let scanner = DirectoryReconciler(store: store, root: rootID, location: location, excluded: "",
+                                              ignored: [], configuration: IndexExclusions())
+            try store.database.transaction {
+                try store.beginScan(rootID, at: initial, searchable: true)
+                let result = try scanner.reconcileDirectory(initial)
+                try store.enqueueDirectories(result.children, in: rootID)
+                try store.consumeDirectory(initial.id)
+                try store.updateRoot(rootID, volume: events.identity, inode: location.inode,
+                                     event: events.lastID > 0 ? events.lastID : nil, available: true, warning: nil)
+            }
+        }
+
+        let progress = CapturedProgress()
+        let restarted = FileIndex(database: fixture.database) { progress.append($0.progress) }
+        #expect(try restarted.search("saved-at-root").results.count == 1)
+        #expect(try restarted.search("still-to-scan").results.isEmpty)
+        try await restarted.start()
+        #expect(try restarted.search("still-to-scan").results.count == 1)
+        #expect(progress.records.last?.scannedItems == 1)
+        let store = try IndexStore(url: fixture.database)
+        #expect(try store.pendingDirectoryCount(in: rootID) == 0)
+        #expect(try store.savedScan(rootID)?.completedAt != nil)
+    }
+
+    @Test func testDirectoryNameRuleAppliesAtAnyDepthAndToLiveUpdates() async throws {
+        let fixture = try Fixture()
+        let app = try fixture.directory("project")
+        let packages = try fixture.directory("node_modules", under: app)
+        let top = try fixture.directory("node_modules")
+        let other = try fixture.directory("other")
+        try fixture.write("dependency-marker.txt", in: packages)
+        try fixture.write("top-dependency-marker.txt", in: top)
+        try fixture.write("node_modules", in: other)
+
+        let before = FileIndex(database: fixture.database)
+        try await before.start(defaultRoots: [fixture.root])
+        #expect(try before.search("dependency-marker").results.count == 2)
+        await before.stop()
+
+        let progress = CapturedProgress()
+        let after = FileIndex(database: fixture.database) { progress.append($0.progress) }
+        try await after.start(defaultRoots: [fixture.root], ignoredDirectoryNames: ["node_modules"])
+        #expect(progress.records.allSatisfy { $0.scannedItems == 0 })
+        #expect(try after.search("dependency-marker").results.isEmpty)
+        let names = try after.search("node_modules").results
+        #expect(names.count == 1)
+        #expect(names.first?.kind == .file)
+        await #expect(throws: IndexFailure.self) { try await after.indexFolder(packages) }
+
+        let liveDirectory = other.appendingPathComponent("node_modules")
+        try fixture.run("/bin/rm", liveDirectory.path)
+        try fixture.run("/bin/mkdir", liveDirectory.path)
+        try fixture.run("/usr/bin/touch", liveDirectory.appendingPathComponent("live-probe.txt").path,
+                        other.appendingPathComponent("visible-probe.txt").path)
+        try await eventually("替换后的同名目录及其后代不应出现在实时索引") {
+            try after.search("node_modules").results.isEmpty && after.search("visible-probe").results.count == 1
+        }
+        #expect(try after.search("live-probe").results.isEmpty)
+        await after.stop()
+        let restored = FileIndex(database: fixture.database)
+        try await restored.start(defaultRoots: [fixture.root])
+        #expect(try restored.search("live-probe").results.count == 1)
+
+        let oldConfig = fixture.base.appendingPathComponent("index-config.json")
+        try Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":[]}"#.utf8).write(to: oldConfig)
+        #expect(try IndexConfiguration.load(at: oldConfig).ignoredDirectoryNames == ["node_modules", ".venv"])
+    }
+
+    @Test func testConfigurationAcceptsBareDirectoryNamesInIgnoredPaths() throws {
+        let fixture = try Fixture()
+        let url = fixture.base.appendingPathComponent("index-config.json")
+        let mixed = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["~/Downloads/cache","node_modules",".venv","/private/tmp/scratch.*"],"ignoredDirectoryNames":["node_modules","DerivedData"]}"#.utf8)
+        try mixed.write(to: url)
+        let configuration = try IndexConfiguration.load(at: url)
+        #expect(configuration.ignoredPaths == ["~/Downloads/cache", "/private/tmp/scratch.*"])
+        #expect(configuration.ignoredDirectoryNames == ["node_modules", "DerivedData", ".venv"])
+        #expect(try Data(contentsOf: url) == mixed)
+
+        let relative = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["folder/nested"]}"#.utf8)
+        try relative.write(to: url)
+        #expect(throws: IndexFailure.self) { try IndexConfiguration.load(at: url) }
+    }
+
+    @Test func testUnreadableDirectoryHidesCachedDescendantsAndCanRecover() async throws {
+        let fixture = try Fixture()
+        let protectedFolder = try fixture.directory("protected")
+        try fixture.write("permissions-probe.txt", in: protectedFolder)
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        try await index.addRoot(fixture.root)
+        #expect(try index.search("permissions-probe").results.count == 1)
+
+        try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: protectedFolder.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: protectedFolder.path) }
+        try await index.rebuild()
+        #expect(try index.search("permissions-probe").results.isEmpty)
+        let store = try IndexStore(url: fixture.database)
+        let saved = try store.database.prepare("SELECT count(*) FROM entries WHERE name = 'permissions-probe.txt'")
+        #expect(try saved.step())
+        #expect(saved.integer(0) == 1)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: protectedFolder.path)
+        try await index.rebuild()
+        #expect(try index.search("permissions-probe").results.count == 1)
+    }
+
+    @Test func testRootRemovalAndSearchCancellation() async throws {
+        let fixture = try Fixture()
+        try fixture.write("removal-probe.txt")
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        try await index.addRoot(fixture.root)
+
+        let token = SearchCancellation()
+        token.cancel()
+        #expect(throws: CancellationError.self) {
+            try index.search("probe", cancellation: token)
+        }
+
+        let store = try IndexStore(url: fixture.database)
+        let id = try #require(try store.roots().first?.id)
+        try await index.removeRoot(id)
+        #expect(try index.search("removal-probe").results.isEmpty)
+        #expect(try store.roots().isEmpty)
+    }
+
+    @Test func testDefaultsKeepExistingScopesAndRespectRemovalOnRestart() async throws {
+        let fixture = try Fixture()
+        let custom = try fixture.directory("custom")
+        let independent = try fixture.directory("independent", under: fixture.base)
+        try fixture.write("custom-probe.txt", in: custom)
+        try fixture.write("default-probe.txt")
+        try fixture.write("independent-probe.txt", in: independent)
+
+        let previous = FileIndex(database: fixture.database)
+        try await previous.start()
+        try await previous.addRoot(custom)
+        await previous.stop()
+
+        let defaults = [fixture.root, independent, fixture.root, fixture.base.appendingPathComponent("missing")]
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: defaults)
+        let store = try IndexStore(url: fixture.database)
+        #expect(try store.roots().count == 3)
+        #expect(try index.search("probe", ordering: SearchOrdering()).results.map(\.name) == [
+            "custom-probe.txt", "default-probe.txt", "independent-probe.txt",
+        ])
+        #expect(try index.search("path:\"\(custom.path)\" probe").results.map(\.name) == ["custom-probe.txt"])
+
+        let rootPath = try canonicalPath(fixture.root.path)
+        let seeded = try #require(try store.roots().first(where: { $0.path == rootPath }))
+        try await index.removeRoot(seeded.id)
+        #expect(try index.search("probe", ordering: SearchOrdering()).results.map(\.name) == ["custom-probe.txt", "independent-probe.txt"])
+        await index.stop()
+
+        let restarted = FileIndex(database: fixture.database)
+        try await restarted.start(defaultRoots: defaults)
+        #expect(try store.roots().count == 2)
+        #expect(try restarted.search("probe", ordering: SearchOrdering()).results.map(\.name) == ["custom-probe.txt", "independent-probe.txt"])
+    }
+
+    @Test func testSelectedFolderAndAllIndexScopesReportProgress() async throws {
+        let fixture = try Fixture()
+        let selected = try fixture.directory("selected")
+        let sibling = try fixture.directory("sibling")
+        let otherRoot = try fixture.directory("independent", under: fixture.base)
+        let progress = CapturedProgress()
+        let index = FileIndex(database: fixture.database) { progress.append($0.progress) }
+        try await index.start(defaultRoots: [fixture.root, otherRoot])
+        #expect(progress.records.contains { $0.completedUnits == 0 && $0.discoveredUnits == 2 })
+        #expect(progress.records.contains {
+            $0.completedScopes == 2 && $0.completedUnits == 4 && $0.discoveredUnits == 4
+        })
+
+        try fixture.write("selected-probe.txt", in: selected)
+        try fixture.write("sibling-probe.txt", in: sibling)
+        try fixture.write("independent-probe.txt", in: otherRoot)
+        try await index.indexFolder(selected)
+        #expect(try index.search("selected-probe").results.map(\.name) == ["selected-probe.txt"])
+        #expect(progress.records.contains {
+            $0.totalScopes == 1 && $0.scannedItems == 1 && $0.completedUnits == 1 && $0.discoveredUnits == 1
+        })
+        let store = try IndexStore(url: fixture.database)
+        #expect(try store.roots().count == 2)
+
+        try await index.rebuild()
+        #expect(Set(try index.search("probe").results.map(\.name)) == [
+            "selected-probe.txt", "sibling-probe.txt", "independent-probe.txt",
+        ])
+        #expect(progress.records.contains {
+            $0.completedScopes == 2 && $0.scannedItems == 5 && $0.completedUnits == 4 && $0.discoveredUnits == 4
+        })
+
+        let additional = try fixture.directory("additional", under: fixture.base)
+        try fixture.write("added-scope.txt", in: additional)
+        try await index.indexFolder(additional)
+        #expect(try index.search("added-scope").results.count == 1)
+        #expect(try store.roots().count == 3)
+    }
+
+    @Test func testIgnoreRulesExcludePathsFromSearchAndSurviveRestart() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("ignore-folder")
+        let deep = try fixture.directory("nested", under: folder)
+        let sibling = try fixture.directory("ignore-folder-keep")
+        let exactFile = fixture.root.appendingPathComponent("rule-file.txt")
+        let nestedFile = deep.appendingPathComponent("rule-nested.txt")
+        try Data("Unique ignored body".utf8).write(to: exactFile)
+        try Data("Unique ignored body".utf8).write(to: nestedFile)
+        try fixture.write("rule-file.txt", in: sibling)
+        let fileRule = IndexIgnoreRule(path: try canonicalPath(exactFile.path), isDirectory: false)
+        let folderRule = IndexIgnoreRule(path: try canonicalPath(folder.path), isDirectory: true)
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root, deep])
+        try await index.indexContents()
+        #expect(try index.search("unique ignored body", searchContents: true).results.count == 2)
+
+        try await index.ignore([fileRule, folderRule])
+        #expect(try index.search("rule-").results.map(\.folder) == [try canonicalPath(sibling.path)])
+        #expect(try index.search("unique ignored body", searchContents: true).results.isEmpty)
+        #expect(files.fileExists(atPath: exactFile.path))
+        #expect(files.fileExists(atPath: nestedFile.path))
+        await #expect(throws: IndexFailure.self) { try await index.indexFolder(deep) }
+
+        try fixture.run("/usr/bin/touch", deep.appendingPathComponent("rule-new-nested.txt").path,
+                        sibling.appendingPathComponent("rule-new-sibling.txt").path)
+        try await eventually("The sibling updates without exposing ignored descendants") {
+            try index.search("rule-new").results.map(\.name) == ["rule-new-sibling.txt"]
+        }
+        try await index.rebuild()
+        #expect(try index.search("ignore-folder", ordering: SearchOrdering()).results.map(\.name) == ["ignore-folder-keep"])
+        await index.stop()
+
+        let restarted = FileIndex(database: fixture.database)
+        try await restarted.start(defaultRoots: [fixture.root, deep])
+        let store = try IndexStore(url: fixture.database)
+        #expect(Set(try store.ignoreRules()) == [fileRule, folderRule])
+        #expect(try restarted.search("rule-").results.count == 2)
+        try await restarted.removeIgnore(folderRule)
+        #expect(Set(try restarted.search("rule-").results.map(\.name)) ==
+            ["rule-file.txt", "rule-nested.txt", "rule-new-nested.txt", "rule-new-sibling.txt"])
+        #expect(try restarted.search("rule-").results.count == 4)
+        try await restarted.removeIgnore(fileRule)
+        #expect(try restarted.search("rule-").results.count == 5)
+        #expect(try store.ignoreRules().isEmpty)
+    }
+
+    @Test func testFolderIgnoreUpdatesConfigurationAndSearchTogether() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("folder [literal]*")
+        let sibling = try fixture.directory("another-folder")
+        try Data("Unique config body".utf8).write(to: folder.appendingPathComponent("config-probe.txt"))
+        try fixture.write("config-probe.txt", in: sibling)
+        let config = fixture.base.appendingPathComponent("index-config.json")
+        let original = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["~/Downloads/cache"],"other":{"value":true}}"#.utf8)
+        try original.write(to: config)
+        let index = FileIndex(database: fixture.database, configuration: config)
+        try await index.start(defaultRoots: [fixture.root])
+        try await index.indexContents()
+        #expect(try index.search("config-probe").results.count == 2)
+
+        let rule = IndexIgnoreRule(path: try canonicalPath(folder.path), isDirectory: true)
+        try await index.ignore([rule])
+        try await index.ignore([rule])
+        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
+        #expect(try IndexConfiguration.load(at: config).ignoredPaths == ["~/Downloads/cache"])
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any]
+        #expect((object?["other"] as? [String: Bool])?["value"] == true)
+        #expect(try index.search("config-probe").results.map(\.folder) == [try canonicalPath(sibling.path)])
+        #expect(try index.search("unique config body", searchContents: true).results.isEmpty)
+        #expect(files.fileExists(atPath: folder.appendingPathComponent("config-probe.txt").path))
+
+        try await index.removeIgnore(rule)
+        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths.isEmpty)
+        #expect(try index.search("config-probe").results.count == 2)
+        try Data("invalid JSON".utf8).write(to: config)
+        await #expect(throws: IndexFailure.self) { try await index.ignore([rule]) }
+        #expect(try index.search("config-probe").results.count == 2)
+    }
+
+    @Test func testMigrationMirrorsOldFolderRulesAndHonorsLaterTextEdits() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("legacy-ignored")
+        try fixture.write("legacy-config-probe.txt", in: folder)
+        let config = fixture.base.appendingPathComponent("index-config.json")
+        let original = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":[]}"#.utf8)
+        try original.write(to: config)
+
+        let oldIndex = FileIndex(database: fixture.database)
+        try await oldIndex.start(defaultRoots: [fixture.root])
+        let rule = IndexIgnoreRule(path: try canonicalPath(folder.path), isDirectory: true)
+        try await oldIndex.ignore([rule])
+        await oldIndex.stop()
+
+        let migrated = FileIndex(database: fixture.database, configuration: config)
+        try await migrated.start()
+        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
+        #expect(try migrated.search("legacy-config-probe").results.isEmpty)
+        await migrated.stop()
+
+        try original.write(to: config, options: [.atomic])
+        let restarted = FileIndex(database: fixture.database, configuration: config)
+        try await restarted.start()
+        #expect(try restarted.search("legacy-config-probe").results.count == 1)
+        #expect(try Data(contentsOf: config) == original)
+    }
+
+    @Test func testIgnoredRootRecoversButRetainsChildRule() async throws {
+        let fixture = try Fixture()
+        let child = try fixture.directory("ignore-this")
+        try fixture.write("root-probe-child.txt", in: child)
+        try fixture.write("root-probe-sibling.txt")
+        let rootRule = IndexIgnoreRule(path: try canonicalPath(fixture.root.path), isDirectory: true)
+        let childRule = IndexIgnoreRule(path: try canonicalPath(child.path), isDirectory: true)
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        try await index.ignore([childRule, rootRule])
+        #expect(try index.search("root-probe").results.isEmpty)
+        let store = try IndexStore(url: fixture.database)
+        #expect(try store.roots().map(\.available) == [false])
+
+        try await index.removeIgnore(rootRule)
+        #expect(try index.search("root-probe").results.map(\.name) == ["root-probe-sibling.txt"])
+        #expect(try store.roots().map(\.available) == [true])
+        try await index.removeIgnore(childRule)
+        #expect(try index.search("root-probe").results.count == 2)
+    }
+
+    @Test func testTrashedResultsRemoveDirectoryDescendantsAndKeepRestoredPaths() async throws {
+        let fixture = try Fixture()
+        let folder = try fixture.directory("trash-folder")
+        try fixture.write("trash-child.txt", in: folder)
+        try fixture.write("trash-regular.txt")
+        try fixture.write("trash-restored.txt")
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+        let targets = try index.search("trash-").results.filter { $0.name != "trash-child.txt" }
+        #expect(targets.count == 3)
+
+        try files.removeItem(at: folder)
+        try files.removeItem(at: fixture.root.appendingPathComponent("trash-regular.txt"))
+        try await index.removeTrashedResults(targets)
+        #expect(try index.search("trash-").results.map(\.name) == ["trash-restored.txt"])
+        try await index.removeTrashedResults(targets)
+        #expect(try index.search("trash-").results.map(\.name) == ["trash-restored.txt"])
+    }
+
+    private func eventually(
+        _ message: String, timeout: TimeInterval = 10, condition: () throws -> Bool,
+        location: SourceLocation = #_sourceLocation
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if try condition() { return }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        Issue.record(Comment(rawValue: message), sourceLocation: location)
+    }
+
+    private func samplePDF() -> Data {
+        let stream = "BT /F1 14 Tf 40 100 Td (Approved minutes) Tj ET"
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 180] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length \(stream.utf8.count) >>\nstream\n\(stream)\nendstream",
+        ]
+        var pdf = "%PDF-1.4\n"
+        var offsets: [Int] = []
+        for (index, object) in objects.enumerated() {
+            offsets.append(pdf.utf8.count)
+            pdf.append("\(index + 1) 0 obj\n\(object)\nendobj\n")
+        }
+        let start = pdf.utf8.count
+        let count = offsets.count + 1
+        pdf.append("xref\n0 \(count)\n0000000000 65535 f \n")
+        for offset in offsets { pdf.append(String(format: "%010d 00000 n \n", offset)) }
+        pdf.append("trailer\n<< /Size \(count) /Root 1 0 R >>\nstartxref\n\(start)\n%%EOF\n")
+        return Data(pdf.utf8)
+    }
+}
+
+private final class CapturedProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [IndexProgress] = []
+
+    var records: [IndexProgress] { lock.withLock { values } }
+
+    func append(_ progress: IndexProgress?) {
+        if let progress { lock.withLock { values.append(progress) } }
+    }
+}
+
+private final class Fixture {
+    let base: URL
+    let root: URL
+    let database: URL
+
+    init() throws {
+        base = FileManager.default.temporaryDirectory.appendingPathComponent("filelens-test-\(UUID())")
+        root = base.appendingPathComponent("indexed")
+        database = base.appendingPathComponent("support/index.sqlite")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: base) }
+
+    @discardableResult
+    func directory(_ name: String, under parent: URL? = nil) throws -> URL {
+        let directory = (parent ?? root).appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    func write(_ name: String, in directory: URL? = nil) throws {
+        try Data().write(to: (directory ?? root).appendingPathComponent(name))
+    }
+
+    func run(_ executable: String, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+}

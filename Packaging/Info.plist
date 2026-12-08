@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>everything_mac</string>
+    <key>CFBundleExecutable</key>
+    <string>everything_mac</string>
+    <key>CFBundleIconFile</key>
+    <string>everything_mac.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.everything-mac.app</string>
+    <key>CFBundleName</key>
+    <string>everything_mac</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.18</string>
+    <key>CFBundleVersion</key>
+    <string>19</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>everything_mac 会读取已选目录的文件名以提供本地搜索。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>everything_mac 会读取已选目录的文件名以提供本地搜索。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>everything_mac 会读取已选目录的文件名以提供本地搜索。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>everything_mac 会读取你选定的 APFS 卷目录。</string>
+</dict>
+</plist>

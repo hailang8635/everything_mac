@@ -1,0 +1,513 @@
+import AppKit
+import FileSearchCore
+import SwiftUI
+
+@MainActor
+final class SearchModel: ObservableObject {
+    let appName = "everything_mac"
+
+    @Published var query = "" {
+        didSet {
+            if oldValue != query { refresh(newQuery: true) }
+        }
+    }
+    @Published var selection: Set<SearchResult.ID> = []
+    @Published var previewURL: URL?
+    @Published private(set) var previewURLs: [URL] = []
+    @Published var showingFolders = false
+    @Published var showingIgnoreRules = false
+    @Published var showingPriorityFolders = false
+    @Published var selectedPriorityFolder: Int?
+    @Published private(set) var draftPriorityFolders: [String] = []
+    @Published private(set) var savingPriorityFolders = false
+    @Published private(set) var priorityEditorError: String?
+    @Published var showingDiskAccess = false
+    @Published var showHidden = false {
+        didSet {
+            if oldValue != showHidden {
+                refresh(newQuery: true)
+            }
+        }
+    }
+    @Published var searchContents = false {
+        didSet {
+            if oldValue != searchContents {
+                refresh(newQuery: true)
+            }
+        }
+    }
+    @Published var sortOrder = [KeyPathComparator(\SearchResult.lastAccessDate, order: .reverse)] {
+        didSet {
+            if oldValue.first != sortOrder.first { refresh() }
+        }
+    }
+    @Published private(set) var roots: [RootStatus] = []
+    @Published private(set) var ignoreRules: [IndexIgnoreRule] = []
+    @Published private(set) var results: [SearchResult] = []
+    @Published private(set) var workingPath: String?
+    @Published private(set) var searching = false
+    @Published private(set) var hasMore = false
+    @Published private(set) var indexingContents = false
+    @Published private(set) var processedContents = 0
+    @Published private(set) var contentIndexSummary: String?
+    @Published private(set) var indexProgress: IndexProgress?
+    @Published private(set) var lastIndexProgress: IndexProgress?
+    @Published private(set) var indexRevision: UInt64 = 0
+    @Published private(set) var indexingManually = false
+    @Published private(set) var trashInProgress = false
+    @Published var errorMessage: String?
+
+    private var ready = false
+    private var starting = false
+    private var priorityFolders: [URL] = []
+    private var originalPriorityFolders: [String] = []
+    private var pageCursor: SearchCursor?
+    private var searchTask: Task<Void, Never>?
+    private var cancellation: SearchCancellation?
+    private var contentToken: SearchCancellation?
+    private var lastContentRefresh = Date.distantPast
+    private let diskAccessIntroKey = "EverythingMacDiskAccessIntroCompleted"
+    private let indexDirectoryOverride = UserDefaults.standard.string(forKey: "EverythingMacIndexDirectory")
+        ?? UserDefaults.standard.string(forKey: "FileLensIndexDirectory")
+    private let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private var indexDirectory: URL {
+        indexDirectoryOverride.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? applicationSupport.appendingPathComponent(IndexDataDirectory.directoryName, isDirectory: true)
+    }
+    private var configurationURL: URL { indexDirectory.appendingPathComponent("index-config.json") }
+    private func prepareConfigurationURL() throws -> URL {
+        let directory = if indexDirectoryOverride == nil {
+            try IndexDataDirectory.prepare(in: applicationSupport)
+        } else {
+            indexDirectory
+        }
+        return directory.appendingPathComponent("index-config.json")
+    }
+    private lazy var index: FileIndex = {
+        FileIndex(database: indexDirectory.appendingPathComponent(IndexDataDirectory.databaseName),
+                  configuration: configurationURL) { [weak self] update in
+            Task { @MainActor in self?.apply(update) }
+        }
+    }()
+
+    func prepareLaunch() async {
+        if UserDefaults.standard.bool(forKey: diskAccessIntroKey) {
+            await start()
+        } else {
+            showingDiskAccess = true
+        }
+    }
+
+    func openDiskAccessSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+        NSWorkspace.shared.open(url)
+    }
+
+    func beginIndexing() {
+        UserDefaults.standard.set(true, forKey: diskAccessIntroKey)
+        showingDiskAccess = false
+        Task { await start() }
+    }
+
+    func start() async {
+        guard !ready, !starting else { return }
+        starting = true
+        defer { starting = false }
+        do {
+            let config = try IndexConfiguration.load(at: prepareConfigurationURL())
+            priorityFolders = config.priorityURLs()
+            try await index.start(defaultRoots: priorityFolders, diskRoots: config.bootDiskRoots(),
+                                  ignoredPaths: config.ignoredPaths, ignoredDirectoryNames: config.ignoredDirectoryNames)
+            ready = true
+            refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func editConfiguration() {
+        do {
+            let configurationURL = try prepareConfigurationURL()
+            if !FileManager.default.fileExists(atPath: configurationURL.path) {
+                _ = try IndexConfiguration.load(at: configurationURL)
+            }
+            if let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+                NSWorkspace.shared.open([configurationURL], withApplicationAt: editor,
+                                        configuration: NSWorkspace.OpenConfiguration())
+            } else {
+                NSWorkspace.shared.open(configurationURL)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func editPriorityFolders() {
+        do {
+            originalPriorityFolders = try IndexConfiguration.load(at: prepareConfigurationURL()).priorityFolders
+            draftPriorityFolders = originalPriorityFolders
+            selectedPriorityFolder = nil
+            priorityEditorError = nil
+            showingPriorityFolders = true
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func choosePriorityFolder() {
+        presentFolderPicker(title: "选择优先文件夹", prompt: "添加文件夹") { url in
+            guard self.showingPriorityFolders, !self.savingPriorityFolders else { return }
+            let path = IndexConfiguration.normalizedDirectoryPath(url.path)
+            if let existing = self.draftPriorityFolders.firstIndex(where: { IndexConfiguration.normalizedDirectoryPath($0) == path }) {
+                self.selectedPriorityFolder = existing
+                return
+            }
+            self.draftPriorityFolders.append(path)
+            self.selectedPriorityFolder = self.draftPriorityFolders.count - 1
+        }
+    }
+
+    func movePriorityFolder(by offset: Int) {
+        guard let current = selectedPriorityFolder, draftPriorityFolders.indices.contains(current),
+              draftPriorityFolders.indices.contains(current + offset) else { return }
+        draftPriorityFolders.swapAt(current, current + offset)
+        selectedPriorityFolder = current + offset
+    }
+
+    func removePriorityFolder() {
+        guard let current = selectedPriorityFolder, draftPriorityFolders.indices.contains(current) else { return }
+        draftPriorityFolders.remove(at: current)
+        selectedPriorityFolder = draftPriorityFolders.isEmpty ? nil : min(current, draftPriorityFolders.count - 1)
+    }
+
+    var hasPriorityChanges: Bool { draftPriorityFolders != originalPriorityFolders }
+
+    func savePriorityFolders() {
+        guard hasPriorityChanges, !savingPriorityFolders else { return }
+        let folders = draftPriorityFolders
+        let original = originalPriorityFolders
+        savingPriorityFolders = true
+        priorityEditorError = nil
+        Task {
+            defer { savingPriorityFolders = false }
+            do {
+                await start()
+                try await index.setPriorityFolders(folders, replacing: original)
+                priorityFolders = folders.map(IndexConfiguration.directoryURL)
+                showingPriorityFolders = false
+                refresh()
+            } catch {
+                priorityEditorError = error.localizedDescription
+            }
+        }
+    }
+
+    private func apply(_ update: IndexUpdate) {
+        guard update.revision >= indexRevision else { return }
+        ready = true
+        roots = update.roots
+        ignoreRules = update.ignoreRules
+        workingPath = update.workingPath
+        indexProgress = update.progress
+        if let progress = update.progress, progress.completedScopes == progress.totalScopes, progress.scannedItems > 0 {
+            lastIndexProgress = progress
+        }
+        if indexRevision != update.revision {
+            indexRevision = update.revision
+            refresh()
+        }
+    }
+
+    var isIndexingFiles: Bool { indexProgress != nil || workingPath != nil }
+
+    func loadIndexedFolders() async throws -> [IndexedFolder] {
+        guard ready else { return [] }
+        let index = index
+        let includeHidden = showHidden
+        let token = SearchCancellation()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                try index.indexedFolders(showHidden: includeHidden, cancellation: token)
+            }.value
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    var canStartContentIndex: Bool {
+        !showingDiskAccess && !starting && !indexingContents && !indexingManually
+            && indexProgress == nil && roots.contains(where: \.available)
+    }
+
+    func chooseContentFolder() {
+        guard canStartContentIndex else { return }
+        presentFolderPicker(title: "选择要建立正文索引的文件夹", prompt: "建立正文索引") { url in
+            self.buildContentIndex(in: url)
+        }
+    }
+
+    func cancelContentIndex() { contentToken?.cancel() }
+
+    func buildContentIndex(in folder: URL? = nil) {
+        guard canStartContentIndex else { return }
+        let token = SearchCancellation()
+        contentToken = token
+        indexingContents = true
+        processedContents = 0
+        contentIndexSummary = nil
+        lastContentRefresh = .distantPast
+        let index = index
+        let includeHidden = showHidden
+        let didIndexBatch: @Sendable (Int) -> Void = { [weak self] count in
+            Task { @MainActor in
+                guard let self, self.contentToken === token else { return }
+                self.processedContents += count
+                guard self.searchContents, !self.query.isEmpty,
+                      Date().timeIntervalSince(self.lastContentRefresh) >= 0.5 else { return }
+                self.lastContentRefresh = Date()
+                self.refresh()
+            }
+        }
+        Task { [weak self] in
+            var processed: Int?
+            do {
+                if let folder { try await index.indexFolder(folder) }
+                processed = try await Task.detached(priority: .utility) {
+                    try await index.indexContents(in: folder, showHidden: includeHidden, cancellation: token,
+                                                  didIndexBatch: didIndexBatch)
+                }.value
+            } catch {
+                if let self, self.contentToken === token, !(error is CancellationError) {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            guard let self, self.contentToken === token else { return }
+            self.contentToken = nil
+            self.indexingContents = false
+            if token.isCancelled {
+                self.contentIndexSummary = "正文索引已停止"
+            } else if let processed {
+                self.contentIndexSummary = "正文索引完成 · 本次处理 \(processed.formatted()) 个文件"
+            }
+            if self.searchContents && !self.query.isEmpty { self.refresh() }
+        }
+    }
+
+    func chooseFolder(reindex: Bool = false) {
+        guard !showingDiskAccess else { return }
+        if reindex && indexingManually { return }
+        presentFolderPicker(title: reindex ? "选择要索引的文件夹" : "选择索引目录",
+                            prompt: reindex ? "开始索引" : "加入索引") { url in
+            if reindex {
+                await self.runManualIndex { try await self.index.indexFolder(url) }
+            } else {
+                await self.add(url)
+            }
+        }
+    }
+
+    func chooseIgnoredFolder() {
+        presentFolderPicker(title: "选择要忽略的文件夹", prompt: "忽略文件夹") { url in
+            await self.changeIndex { try await self.index.ignore([IndexIgnoreRule(path: url.path, isDirectory: true)]) }
+        }
+    }
+
+    private func presentFolderPicker(title: String, prompt: String, action: @escaping @MainActor (URL) async -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.prompt = prompt
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in await action(url) }
+        }
+    }
+
+    func ignore(_ items: [SearchResult]) {
+        let rules = items.map { IndexIgnoreRule(path: $0.path, isDirectory: $0.kind == .directory) }
+        Task { await changeIndex { try await index.ignore(rules) } }
+    }
+
+    func ignoreFolder(_ path: String) {
+        Task { await changeIndex { try await index.ignore([IndexIgnoreRule(path: path, isDirectory: true)]) } }
+    }
+
+    func restore(_ rule: IndexIgnoreRule) {
+        showingIgnoreRules = false
+        Task { await runManualIndex { try await index.removeIgnore(rule) } }
+    }
+
+    func ancestorFolders(of result: SearchResult) -> [String] {
+        let boundary = roots.map(\.path).filter { path in
+            result.path == path || result.path.hasPrefix(path == "/" ? "/" : path + "/")
+        }.min(by: { $0.count < $1.count })
+        var folders: [String] = []
+        var path = result.folder
+        while !path.isEmpty && path != "/" {
+            folders.append(path)
+            if path == boundary { break }
+            path = (path as NSString).deletingLastPathComponent
+        }
+        return folders
+    }
+
+    private func add(_ url: URL) async {
+        await start()
+        await changeIndex { try await self.index.addRoot(url) }
+    }
+
+    func rebuild() {
+        Task { await runManualIndex { try await index.rebuild() } }
+    }
+
+    func remove(_ id: RootStatus.ID) {
+        Task { await changeIndex { try await index.removeRoot(id) } }
+    }
+
+    private func changeIndex(_ operation: () async throws -> Void) async {
+        do {
+            try await operation()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func runManualIndex(_ operation: () async throws -> Void) async {
+        guard !showingDiskAccess, !indexingManually else { return }
+        indexingManually = true
+        defer { indexingManually = false }
+        await start()
+        guard ready else { return }
+        await changeIndex(operation)
+    }
+
+    func refresh(newQuery: Bool = false) {
+        pageCursor = nil
+        hasMore = false
+        if newQuery {
+            results = []
+            selection.removeAll()
+        }
+        request(after: nil, debounce: newQuery)
+    }
+
+    func loadMore() {
+        guard !searching, let pageCursor else { return }
+        request(after: pageCursor, debounce: false)
+    }
+
+    private func request(after cursor: SearchCursor?, debounce: Bool) {
+        guard ready else { return }
+        searchTask?.cancel()
+        cancellation?.cancel()
+        let token = SearchCancellation()
+        cancellation = token
+        let text = query
+        let includeHidden = showHidden
+        let matchContents = searchContents
+        let priorityFolders = priorityFolders
+        let primary = sortOrder.first
+        let field: SearchOrdering.Field
+        switch primary?.keyPath {
+        case \SearchResult.sizeBytes: field = .size
+        case \SearchResult.modificationDate: field = .modified
+        case \SearchResult.lastAccessDate: field = .accessed
+        default: field = .name
+        }
+        let ordering = primary.map { SearchOrdering(field: field, ascending: $0.order == .forward) } ?? .recentFirst
+        let index = index
+        searching = true
+        searchTask = Task { [weak self] in
+            do {
+                if debounce { try await Task.sleep(nanoseconds: 45_000_000) }
+                let page = try await Task.detached(priority: .userInitiated) {
+                    try index.search(text, showHidden: includeHidden, searchContents: matchContents,
+                                     priorityFoldersWhenEmpty: priorityFolders,
+                                     ordering: ordering, after: cursor, cancellation: token)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                if cursor == nil {
+                    let retained = selection.intersection(page.results.map(\.id))
+                    results = page.results
+                    if selection != retained { selection = retained }
+                } else {
+                    let displayed = Set(results.map(\.id))
+                    results.append(contentsOf: page.results.filter { !displayed.contains($0.id) })
+                }
+                pageCursor = page.next
+                hasMore = page.next != nil
+                searching = false
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                searching = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func selectedResults(_ ids: Set<SearchResult.ID>) -> [SearchResult] {
+        results.filter { ids.contains($0.id) }
+    }
+
+    func open(_ result: SearchResult?) {
+        guard let result else { return }
+        if NSWorkspace.shared.open(result.url) {
+            let openedAt = Date()
+            Task { await changeIndex { try await index.recordOpen(result.id, at: openedAt) } }
+        } else {
+            errorMessage = "无法打开 \(result.name)。文件可能已移动或当前不可访问。"
+            refresh()
+        }
+    }
+
+    func preview(_ items: [SearchResult]) {
+        guard let first = items.first else { return }
+        previewURLs = items.map(\.url)
+        previewURL = first.url
+    }
+
+    func reveal(_ items: [SearchResult]) {
+        NSWorkspace.shared.activateFileViewerSelecting(items.map(\.url))
+    }
+
+    func copyPaths(_ items: [SearchResult]) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(items.map(\.path).joined(separator: "\n"), forType: .string)
+    }
+
+    func moveToTrash(_ items: [SearchResult]) {
+        guard !trashInProgress else { return }
+        let directories = Set(items.filter { $0.kind == .directory }.map(\.path))
+        let targets = items.filter { item in
+            var parent = item.folder
+            while !parent.isEmpty && parent != "/" {
+                if directories.contains(parent) { return false }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+            return true
+        }
+        guard !targets.isEmpty else { return }
+
+        trashInProgress = true
+        NSWorkspace.shared.recycle(targets.map(\.url)) { [weak self] moved, error in
+            Task { @MainActor in
+                guard let self else { return }
+                defer { self.trashInProgress = false }
+                let movedPaths = Set(moved.keys.map(\.path))
+                let removed = targets.filter { movedPaths.contains($0.path) }
+                let pending = targets.count - removed.count
+                let removedIDs = Set(removed.map(\.id))
+                self.selection.subtract(removedIDs)
+                await self.changeIndex { try await self.index.removeTrashedResults(removed) }
+                if pending > 0 {
+                    let summary = "已将 \(removed.count) 项移到废纸篓，\(pending) 项未能移动。"
+                    self.errorMessage = error.map { summary + "\n" + $0.localizedDescription } ?? summary
+                }
+            }
+        }
+    }
+}

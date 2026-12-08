@@ -1,0 +1,333 @@
+import FileSearchCore
+import QuickLook
+import SwiftUI
+
+struct SearchView: View {
+    private enum Focus { case query, table }
+
+    @ObservedObject var model: SearchModel
+    @FocusState private var focus: Focus?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            searchBar
+            Divider()
+            if model.isIndexingFiles || model.indexingContents {
+                IndexProgressStatus(model: model)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                Divider()
+            }
+            results
+            Divider()
+            statusBar
+        }
+        .frame(minWidth: 800, minHeight: 500)
+        .toolbar {
+            Button("索引目录", systemImage: "folder") { model.showingFolders = true }
+            Button("添加目录", systemImage: "plus") { model.chooseFolder() }
+                .keyboardShortcut("o")
+        }
+        .sheet(isPresented: $model.showingFolders) { folderSheet }
+        .sheet(isPresented: $model.showingIgnoreRules) { ignoreRulesSheet }
+        .sheet(isPresented: $model.showingPriorityFolders) { PriorityFoldersView(model: model) }
+        .sheet(isPresented: $model.showingDiskAccess) { diskAccessSheet }
+        .quickLookPreview($model.previewURL, in: model.previewURLs)
+        .onChange(of: model.searchContents) { _, _ in focus = .query }
+        .task {
+            focus = .query
+            await model.prepareLaunch()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .focusFileSearch)) { _ in
+            focus = .query
+        }
+        .alert(model.appName, isPresented: Binding(
+            get: { model.errorMessage != nil },
+            set: { if !$0 { model.errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 19))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(model.searchContents ? "搜索已索引正文，例如 年度预算 ext:pdf" : "搜索文件名或路径，例如 path:Documents",
+                      text: $model.query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 20))
+                .focused($focus, equals: .query)
+                .accessibilityLabel(model.searchContents ? "搜索文件内容" : "搜索文件名或路径")
+                .onSubmit { model.open(model.selectedResults(model.selection).first ?? model.results.first) }
+                .onKeyPress(.downArrow) {
+                    guard let first = model.results.first else { return .ignored }
+                    model.selection = [first.id]
+                    focus = .table
+                    return .handled
+                }
+            if !model.query.isEmpty {
+                Button {
+                    model.query = ""
+                    focus = .query
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+            Toggle("显示隐藏", isOn: $model.showHidden)
+                .toggleStyle(.checkbox)
+                .fixedSize()
+            Toggle("搜内容", isOn: $model.searchContents)
+                .toggleStyle(.checkbox)
+                .fixedSize()
+                .help("搜索已建立的纯文本、Markdown、源码和有文字层的 PDF 正文索引。通过「索引」菜单手动建立。")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+    }
+
+    private var ignoreRulesSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("忽略规则").font(.title2.bold())
+            if model.ignoreRules.isEmpty {
+                Text("暂无忽略规则。")
+                    .foregroundStyle(.secondary)
+            } else {
+                List(model.ignoreRules) { rule in
+                    HStack(spacing: 10) {
+                        Image(systemName: rule.isDirectory ? "folder" : "doc")
+                            .accessibilityLabel(rule.isDirectory ? "文件夹和子目录" : "文件")
+                        Text(rule.path)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("恢复索引") { model.restore(rule) }
+                            .buttonStyle(.borderless)
+                            .disabled(model.indexingManually)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(minHeight: 150)
+            }
+            HStack {
+                Button("忽略自定义文件夹…") { model.chooseIgnoredFolder() }
+                Spacer()
+                Button("完成") { model.showingIgnoreRules = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 590)
+    }
+
+    private var diskAccessSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("开启完全磁盘访问权限").font(.title2.bold())
+            Text("为 \(model.appName) 开启完全磁盘访问权限，以便索引微信、WPS 等受 macOS 保护的目录。")
+            Text("在系统设置的「隐私与安全性」→「完全磁盘访问权限」中添加并开启此应用。如果系统要求退出并重新打开应用，请按提示操作。")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("打开系统设置") { model.openDiskAccessSettings() }
+                    .keyboardShortcut(.defaultAction)
+                Spacer()
+                Button("开始索引") { model.beginIndexing() }
+            }
+        }
+        .padding(22)
+        .frame(width: 455)
+        .interactiveDismissDisabled()
+    }
+
+    @ViewBuilder
+    private var results: some View {
+        if model.roots.isEmpty {
+            ContentUnavailableView {
+                Label("选择要搜索的目录", systemImage: "folder")
+            } actions: {
+                Button("添加目录…") { model.chooseFolder() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if model.results.isEmpty, model.workingPath != nil || model.searching || model.indexingContents {
+            ProgressView(model.indexingContents ? "正在索引正文…" : "正在读取索引…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.results.isEmpty, !model.roots.contains(where: \.available) {
+            ContentUnavailableView {
+                Label("索引目录暂不可用", systemImage: "folder.badge.questionmark")
+            } actions: {
+                Button("查看索引目录") { model.showingFolders = true }
+            }
+        } else if model.results.isEmpty {
+            ContentUnavailableView(
+                model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "优先目录中暂无文件" : "没有匹配的文件",
+                systemImage: "magnifyingglass"
+            )
+        } else {
+            Table(model.results, selection: $model.selection, sortOrder: $model.sortOrder) {
+                TableColumn("名称", value: \.name) { item in
+                    Label(item.name, systemImage: item.kind == .directory ? "folder" : "doc")
+                        .lineLimit(1)
+                        .help(item.name)
+                }
+                .width(min: 155, ideal: 300)
+                TableColumn("所在目录") { item in
+                    Text(item.folder)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(item.folder)
+                }
+                .width(min: 160, ideal: 360)
+                TableColumn("最近访问", sortUsing: KeyPathComparator(\SearchResult.lastAccessDate)) { item in
+                    dateCell(item.lastAccessDate)
+                }
+                .width(min: 132, ideal: 158)
+                TableColumn("修改时间", sortUsing: KeyPathComparator(\SearchResult.modificationDate)) { item in
+                    dateCell(item.modificationDate)
+                }
+                .width(min: 132, ideal: 158)
+                TableColumn("大小", sortUsing: KeyPathComparator(\SearchResult.sizeBytes)) { item in
+                    if let bytes = item.sizeBytes {
+                        Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                            .lineLimit(1)
+                            .help("\(bytes) 字节")
+                    } else {
+                        Text("—").foregroundStyle(.secondary)
+                    }
+                }
+                .width(min: 68, ideal: 95)
+            }
+            .focused($focus, equals: .table)
+            .onKeyPress(.return) {
+                let items = model.selectedResults(model.selection)
+                guard !items.isEmpty else { return .ignored }
+                for item in items { model.open(item) }
+                return .handled
+            }
+            .onKeyPress(.space) {
+                let items = model.selectedResults(model.selection)
+                guard !items.isEmpty else { return .ignored }
+                model.preview(items)
+                return .handled
+            }
+            .contextMenu(forSelectionType: SearchResult.ID.self) { ids in
+                let items = model.selectedResults(ids)
+                if !items.isEmpty {
+                    Button("打开") { for item in items { model.open(item) } }
+                    Button("快速预览") { model.preview(items) }
+                    Button("在 Finder 中显示") { model.reveal(items) }
+                    Button("复制路径") { model.copyPaths(items) }
+                    Divider()
+                    Button(items.count > 1 ? "忽略选中项" : items[0].kind == .directory ? "忽略此文件夹及子目录" : "忽略此文件") {
+                        model.ignore(items)
+                    }
+                    if items.count == 1, let item = items.first {
+                        Menu("忽略上级文件夹") {
+                            ForEach(model.ancestorFolders(of: item), id: \.self) { path in
+                                Button(path) { model.ignoreFolder(path) }
+                            }
+                            Divider()
+                            Button("选择自定义文件夹…") { model.chooseIgnoredFolder() }
+                        }
+                    } else {
+                        Button("忽略自定义文件夹…") { model.chooseIgnoredFolder() }
+                    }
+                    Divider()
+                    Button("移到废纸篓", role: .destructive) { model.moveToTrash(items) }
+                        .disabled(model.trashInProgress)
+                }
+            } primaryAction: { ids in
+                for item in model.selectedResults(ids) { model.open(item) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dateCell(_ date: Date?) -> some View {
+        if let date {
+            Text(date, format: .dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute())
+                .lineLimit(1)
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 12) {
+            Text(model.hasMore ? "已显示 \(model.results.count) 条" : "\(model.results.count) 条结果")
+            if !model.selection.isEmpty {
+                Text("已选中 \(model.selection.count) 项")
+            }
+            if model.indexingContents && (model.indexProgress != nil || model.workingPath != nil) {
+                Text("正在索引正文")
+            } else if let summary = model.contentIndexSummary {
+                Text(summary)
+            }
+            if let root = model.roots.first(where: { $0.warning != nil }) {
+                Button {
+                    model.showingFolders = true
+                } label: {
+                    Label("索引目录有提示", systemImage: "exclamationmark.triangle")
+                }
+                .buttonStyle(.plain)
+                .help(root.warning ?? "")
+            }
+            Spacer()
+            if model.hasMore {
+                Button("加载更多") { model.loadMore() }
+                    .disabled(model.searching)
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 16)
+        .frame(height: 37)
+    }
+
+    private var folderSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("索引目录").font(.title2.bold())
+            if model.roots.isEmpty {
+                Text("添加本地 APFS 目录以开始索引。")
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                List(model.roots) { root in
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: root.available ? "folder" : "folder.badge.questionmark")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(root.path).textSelection(.enabled)
+                            if let warning = root.warning {
+                                Text(warning).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("移除") { model.remove(root.id) }
+                            .buttonStyle(.borderless)
+                            .help("从搜索范围移除")
+                    }
+                    .padding(.vertical, 5)
+                }
+            }
+            HStack {
+                Button("添加目录…") { model.chooseFolder() }
+                Button("索引全部文件") {
+                    model.showingFolders = false
+                    model.rebuild()
+                }
+                    .disabled(model.roots.isEmpty || model.indexingManually)
+                Spacer()
+                Button("完成") { model.showingFolders = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 740, height: 510)
+    }
+}
