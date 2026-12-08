@@ -34,7 +34,7 @@ struct EverythingMacApp: App {
         Window("索引进度", id: "index-progress") {
             IndexProgressView(model: model)
         }
-        .defaultSize(width: 760, height: 590)
+        .defaultSize(width: 760, height: 660)
 
         MenuBarExtra(model.appName, systemImage: "magnifyingglass") {
             Button("打开搜索") { focusSearch() }

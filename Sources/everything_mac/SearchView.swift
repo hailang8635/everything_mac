@@ -264,6 +264,9 @@ struct SearchView: View {
             if !model.selection.isEmpty {
                 Text("已选中 \(model.selection.count) 项")
             }
+            if !model.pendingIgnoreRules.isEmpty {
+                Text("正在保存忽略规则…")
+            }
             if model.indexingContents && (model.indexProgress != nil || model.workingPath != nil) {
                 Text("正在索引正文")
             } else if let summary = model.contentIndexSummary {
@@ -313,6 +316,9 @@ struct SearchView: View {
                             .help("从搜索范围移除")
                     }
                     .padding(.vertical, 5)
+                    .contextMenu {
+                        Button("忽略此文件夹及子目录") { model.ignoreFolder(root.path) }
+                    }
                 }
             }
             HStack {

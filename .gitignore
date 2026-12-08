@@ -2,3 +2,9 @@
 .swiftpm/
 dist/
 .DS_Store
+.idea/misc.xml
+.idea/inspectionProfiles/Project_Default.xml
+.idea/vcs.xml
+.idea/modules.xml
+.idea/go.imports.xml
+.idea/everything_mac.iml

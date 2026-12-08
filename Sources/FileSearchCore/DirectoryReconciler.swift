@@ -15,6 +15,7 @@ struct DirectoryReconciler {
     let excluded: String
     let ignored: Set<String>
     let configuration: IndexExclusions
+    var willIndexFile: ((String) -> Void)? = nil
 
     func reconcile(_ start: IndexedDirectory, didScan: ((String, Int, Int) -> Void)? = nil) throws {
         var pending = [start]
@@ -42,6 +43,7 @@ struct DirectoryReconciler {
             guard childPath != excluded, !ignored.contains(childPath),
                   !configuration.matches(childPath, directoryName: entry.kind == .directory ? entry.name : nil),
                   entry.name != ".DS_Store" || entry.kind == .directory else { continue }
+            if entry.kind == .file { willIndexFile?(childPath) }
             entry.hidden = directory.hidden || entry.hidden
             let old = previous.removeValue(forKey: Data(entry.name.utf8))
             if let old, old.entry.kind == entry.kind, old.entry.inode == entry.inode {

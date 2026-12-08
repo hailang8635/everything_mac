@@ -51,10 +51,12 @@ final class SearchModel: ObservableObject {
     @Published private(set) var processedContents = 0
     @Published private(set) var contentIndexSummary: String?
     @Published private(set) var indexProgress: IndexProgress?
+    @Published private(set) var progressFilePaths: [String] = []
     @Published private(set) var lastIndexProgress: IndexProgress?
     @Published private(set) var indexRevision: UInt64 = 0
     @Published private(set) var indexingManually = false
     @Published private(set) var trashInProgress = false
+    @Published private(set) var pendingIgnoreRules: Set<IndexIgnoreRule> = []
     @Published var errorMessage: String?
 
     private var ready = false
@@ -66,6 +68,7 @@ final class SearchModel: ObservableObject {
     private var cancellation: SearchCancellation?
     private var contentToken: SearchCancellation?
     private var lastContentRefresh = Date.distantPast
+    private var lastMetadataFilePaths: [String] = []
     private let diskAccessIntroKey = "EverythingMacDiskAccessIntroCompleted"
     private let indexDirectoryOverride = UserDefaults.standard.string(forKey: "EverythingMacIndexDirectory")
         ?? UserDefaults.standard.string(forKey: "FileLensIndexDirectory")
@@ -209,6 +212,10 @@ final class SearchModel: ObservableObject {
         ignoreRules = update.ignoreRules
         workingPath = update.workingPath
         indexProgress = update.progress
+        if lastMetadataFilePaths != update.recentFilePaths {
+            lastMetadataFilePaths = update.recentFilePaths
+            progressFilePaths = update.recentFilePaths
+        }
         if let progress = update.progress, progress.completedScopes == progress.totalScopes, progress.scannedItems > 0 {
             lastIndexProgress = progress
         }
@@ -220,14 +227,14 @@ final class SearchModel: ObservableObject {
 
     var isIndexingFiles: Bool { indexProgress != nil || workingPath != nil }
 
-    func loadIndexedFolders() async throws -> [IndexedFolder] {
-        guard ready else { return [] }
+    func loadIndexInventory() async throws -> IndexInventory? {
+        guard ready else { return nil }
         let index = index
         let includeHidden = showHidden
         let token = SearchCancellation()
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
-                try index.indexedFolders(showHidden: includeHidden, cancellation: token)
+                try index.indexInventory(showHidden: includeHidden, cancellation: token)
             }.value
         } onCancel: {
             token.cancel()
@@ -254,6 +261,7 @@ final class SearchModel: ObservableObject {
         contentToken = token
         indexingContents = true
         processedContents = 0
+        progressFilePaths = []
         contentIndexSummary = nil
         lastContentRefresh = .distantPast
         let index = index
@@ -268,13 +276,19 @@ final class SearchModel: ObservableObject {
                 self.refresh()
             }
         }
+        let didUpdateFiles: @Sendable ([String]) -> Void = { [weak self] paths in
+            Task { @MainActor in
+                guard let self, self.contentToken === token, self.progressFilePaths != paths else { return }
+                self.progressFilePaths = paths
+            }
+        }
         Task { [weak self] in
             var processed: Int?
             do {
                 if let folder { try await index.indexFolder(folder) }
                 processed = try await Task.detached(priority: .utility) {
                     try await index.indexContents(in: folder, showHidden: includeHidden, cancellation: token,
-                                                  didIndexBatch: didIndexBatch)
+                                                  didIndexBatch: didIndexBatch, didUpdateFiles: didUpdateFiles)
                 }.value
             } catch {
                 if let self, self.contentToken === token, !(error is CancellationError) {
@@ -308,7 +322,7 @@ final class SearchModel: ObservableObject {
 
     func chooseIgnoredFolder() {
         presentFolderPicker(title: "选择要忽略的文件夹", prompt: "忽略文件夹") { url in
-            await self.changeIndex { try await self.index.ignore([IndexIgnoreRule(path: url.path, isDirectory: true)]) }
+            self.ignoreFolder(url.path)
         }
     }
 
@@ -328,11 +342,34 @@ final class SearchModel: ObservableObject {
 
     func ignore(_ items: [SearchResult]) {
         let rules = items.map { IndexIgnoreRule(path: $0.path, isDirectory: $0.kind == .directory) }
-        Task { await changeIndex { try await index.ignore(rules) } }
+        submitIgnore(rules)
     }
 
     func ignoreFolder(_ path: String) {
-        Task { await changeIndex { try await index.ignore([IndexIgnoreRule(path: path, isDirectory: true)]) } }
+        submitIgnore([IndexIgnoreRule(path: path, isDirectory: true)])
+    }
+
+    private func submitIgnore(_ rules: [IndexIgnoreRule]) {
+        let newRules = Set(rules).subtracting(pendingIgnoreRules)
+        guard !newRules.isEmpty else { return }
+        pendingIgnoreRules.formUnion(newRules)
+        results = withoutPendingIgnores(results)
+        let retained = selection.intersection(results.map(\.id))
+        if selection != retained { selection = retained }
+        Task {
+            await changeIndex { try await index.ignore(Array(newRules)) }
+            pendingIgnoreRules.subtract(newRules)
+            refresh()
+        }
+    }
+
+    private func withoutPendingIgnores(_ entries: [SearchResult]) -> [SearchResult] {
+        guard !pendingIgnoreRules.isEmpty else { return entries }
+        return entries.filter { item in
+            !pendingIgnoreRules.contains { rule in
+                item.path == rule.path || (rule.isDirectory && item.path.hasPrefix(rule.path == "/" ? "/" : rule.path + "/"))
+            }
+        }
     }
 
     func restore(_ rule: IndexIgnoreRule) {
@@ -429,13 +466,14 @@ final class SearchModel: ObservableObject {
                                      ordering: ordering, after: cursor, cancellation: token)
                 }.value
                 guard !Task.isCancelled, let self else { return }
+                let visible = withoutPendingIgnores(page.results)
                 if cursor == nil {
-                    let retained = selection.intersection(page.results.map(\.id))
-                    results = page.results
+                    let retained = selection.intersection(visible.map(\.id))
+                    results = visible
                     if selection != retained { selection = retained }
                 } else {
                     let displayed = Set(results.map(\.id))
-                    results.append(contentsOf: page.results.filter { !displayed.contains($0.id) })
+                    results.append(contentsOf: visible.filter { !displayed.contains($0.id) })
                 }
                 pageCursor = page.next
                 hasMore = page.next != nil

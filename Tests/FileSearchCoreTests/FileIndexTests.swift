@@ -301,16 +301,22 @@ struct FileIndexTests {
         let second = try insertFolder("team", under: top)
         let third = try insertFolder("project", under: second)
         _ = try insertFolder("fourth-level", under: third)
-        _ = try insertFolder(".hidden", under: top, hidden: true)
+        let hidden = try insertFolder(".hidden", under: top, hidden: true)
         let blocked = try insertFolder("blocked", under: top)
         try store.block(blocked, true)
         _ = try insertFolder("behind-block", under: blocked)
         _ = try store.insert(DirectoryEntry(name: "report.txt", kind: .file, inode: 0, hidden: false),
                              parent: top, root: root)
+        _ = try store.insert(DirectoryEntry(name: "hidden.txt", kind: .file, inode: 0, hidden: true),
+                             parent: hidden, root: root)
+        _ = try store.insert(DirectoryEntry(name: "blocked.txt", kind: .file, inode: 0, hidden: false),
+                             parent: blocked, root: root)
 
         let deep = try store.createRoot("/Volumes/External/Work/Deep")
         try store.updateRoot(deep, volume: nil, inode: nil, event: nil, available: true, warning: nil)
-        _ = try store.createRoot("/Unavailable")
+        let unavailable = try store.createRoot("/Unavailable")
+        _ = try store.insert(DirectoryEntry(name: "unavailable.txt", kind: .file, inode: 0, hidden: false),
+                             parent: store.rootEntry(unavailable), root: unavailable)
         let partial = try store.createRoot("/Scanning")
         let partialEntry = try store.rootEntry(partial)
         try store.beginScan(partial, at: IndexedDirectory(id: partialEntry, path: "/Scanning", recursive: true,
@@ -325,6 +331,8 @@ struct FileIndexTests {
             folders.flatMap { [$0.path] + flattenedPaths($0.children ?? []) }
         }
         let index = FileIndex(database: fixture.database)
+        #expect(try index.indexInventory().fileCount == 2)
+        #expect(try index.indexInventory(showHidden: true).fileCount == 2)
         #expect(try flattenedPaths(index.indexedFolders()) == [
             "/Scanning", "/Volumes", "/Volumes/External", "/Volumes/External/Work",
             "/Workspace", "/Workspace/team", "/Workspace/team/project",
@@ -348,6 +356,31 @@ struct FileIndexTests {
         #expect(try index.search("manual marker", searchContents: true).results.map(\.name) == ["first.txt"])
         try await index.indexContents()
         #expect(Set(try index.search("manual marker", searchContents: true).results.map(\.name)) == ["first.txt", "second.txt"])
+    }
+
+    @Test func testProgressReportsABoundedListOfRealFilesForBothIndexingModes() async throws {
+        let fixture = try Fixture()
+        let ignored = try fixture.directory("ignored")
+        try Data("excluded".utf8).write(to: ignored.appendingPathComponent("excluded.txt"))
+        var files: Set<String> = []
+        for number in 0..<18 {
+            let file = fixture.root.appendingPathComponent("activity-\(number).txt")
+            try Data("indexed content".utf8).write(to: file)
+            files.insert(try canonicalPath(file.path))
+        }
+
+        let metadataActivity = CapturedFileActivity()
+        let index = FileIndex(database: fixture.database) { metadataActivity.append($0.recentFilePaths) }
+        try await index.start(defaultRoots: [fixture.root], ignoredPaths: [ignored.path])
+        let recentMetadata = try #require(metadataActivity.latest)
+        #expect(recentMetadata.count == 12)
+        #expect(Set(recentMetadata).isSubset(of: files))
+
+        let contentActivity = CapturedFileActivity()
+        try await index.indexContents(didUpdateFiles: { contentActivity.append($0) })
+        let recentContent = try #require(contentActivity.latest)
+        #expect(recentContent.count == 12)
+        #expect(Set(recentContent).isSubset(of: files))
     }
 
     @Test func testSizeDateAndNameSortingAcrossPages() async throws {
@@ -940,6 +973,42 @@ struct FileIndexTests {
         #expect(try index.search("config-probe").results.count == 2)
     }
 
+    @Test func testIgnoreCanCommitWhileAFullScanIsRunning() async throws {
+        for ignoreRoot in [false, true] {
+            let fixture = try Fixture()
+            let folder = try fixture.directory("skip")
+            try fixture.write("ignore-during-scan.txt", in: folder)
+            try fixture.write("keep-during-scan.txt")
+            for number in 0..<140 { try fixture.directory("branch-\(number)") }
+            let config = fixture.base.appendingPathComponent("index-config.json")
+            try Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":[]}"#.utf8).write(to: config)
+            let rootPath = try canonicalPath(fixture.root.path)
+            let rule = IndexIgnoreRule(path: try canonicalPath((ignoreRoot ? fixture.root : folder).path), isDirectory: true)
+            let probe = IgnoreDuringScanProbe()
+            let index = FileIndex(database: fixture.database, configuration: config) {
+                probe.record($0, rootPath: rootPath, rule: rule)
+            }
+
+            let scanning = Task.detached { try await index.start(defaultRoots: [fixture.root]) }
+            defer { probe.resume() }
+            try await eventually("扫描应该先到达首个保存点") { probe.isPaused }
+            async let ignoring: Void = index.ignore([rule])
+            try await Task.sleep(for: .milliseconds(50))
+            probe.resume()
+            try await ignoring
+            try await scanning.value
+
+            #expect(probe.appliedDuringScan)
+            #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
+            #expect(try index.search("ignore-during-scan").results.isEmpty)
+            #expect(try index.indexInventory().fileCount == (ignoreRoot ? 0 : 1))
+            if ignoreRoot {
+                let store = try IndexStore(url: fixture.database)
+                #expect(try store.roots().map(\.available) == [false])
+            }
+        }
+    }
+
     @Test func testMigrationMirrorsOldFolderRulesAndHonorsLaterTextEdits() async throws {
         let fixture = try Fixture()
         let folder = try fixture.directory("legacy-ignored")
@@ -1052,6 +1121,42 @@ private final class CapturedProgress: @unchecked Sendable {
     func append(_ progress: IndexProgress?) {
         if let progress { lock.withLock { values.append(progress) } }
     }
+}
+
+private final class CapturedFileActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String]?
+
+    var latest: [String]? { lock.withLock { paths } }
+
+    func append(_ value: [String]) {
+        lock.withLock { paths = value }
+    }
+}
+
+private final class IgnoreDuringScanProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value: 0)
+    private var paused = false
+    private var applied = false
+
+    var isPaused: Bool { lock.withLock { paused } }
+    var appliedDuringScan: Bool { lock.withLock { applied } }
+
+    func record(_ update: IndexUpdate, rootPath: String, rule: IndexIgnoreRule) {
+        let pause = lock.withLock {
+            if let progress = update.progress, progress.completedScopes < progress.totalScopes,
+               update.ignoreRules.contains(rule) {
+                applied = true
+            }
+            guard !paused, update.workingPath == rootPath else { return false }
+            paused = true
+            return true
+        }
+        if pause { _ = gate.wait(timeout: .now() + 3) }
+    }
+
+    func resume() { gate.signal() }
 }
 
 private final class Fixture {

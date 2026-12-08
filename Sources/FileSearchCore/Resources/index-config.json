@@ -38,6 +38,7 @@
   ],
   "ignoredDirectoryNames": [
     "node_modules",
+    "site-packages",
     ".venv"
   ],
   "ignoredFolderPaths": [],

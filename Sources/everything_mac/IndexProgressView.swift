@@ -7,8 +7,10 @@ struct IndexProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            IndexProgressStatus(model: model)
+            IndexProgressStatus(model: model, indexedFileCount: snapshot.fileCount)
                 .padding(20)
+            Divider()
+            recentFiles
             Divider()
             Text("已索引目录（/ 下前 3 层）")
                 .font(.headline)
@@ -29,6 +31,9 @@ struct IndexProgressView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(folder.path)
+                            .contextMenu {
+                                Button("忽略此文件夹及子目录") { model.ignoreFolder(folder.path) }
+                            }
                     }
                 }
             }
@@ -36,11 +41,41 @@ struct IndexProgressView: View {
         .frame(minWidth: 570, minHeight: 420)
         .task { await snapshot.follow(model) }
     }
+
+    private var recentFiles: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let indexing = model.isIndexingFiles || model.indexingContents
+            Text(indexing ? "正在处理的文件" : "最近处理的文件")
+                .font(.headline)
+            if model.progressFilePaths.isEmpty {
+                Text(indexing ? "等待文件…" : "暂无处理记录")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(model.progressFilePaths.enumerated()), id: \.offset) { offset, path in
+                            Text((path as NSString).lastPathComponent)
+                                .fontWeight(offset == 0 ? .semibold : .regular)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(path)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .frame(height: 106, alignment: .topLeading)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
 }
 
 @MainActor
 private final class IndexedFolderSnapshot: ObservableObject {
     @Published private(set) var folders: [IndexedFolder] = []
+    @Published private(set) var fileCount: Int64?
     @Published private(set) var loading = true
     @Published private(set) var error: String?
 
@@ -56,9 +91,10 @@ private final class IndexedFolderSnapshot: ObservableObject {
                 lastScanning = scanning
                 lastShowHidden = showHidden
                 do {
-                    let updated = try await model.loadIndexedFolders()
+                    let updated = try await model.loadIndexInventory()
                     try Task.checkCancellation()
-                    if folders != updated { folders = updated }
+                    if let updated, folders != updated.folders { folders = updated.folders }
+                    if fileCount != updated?.fileCount { fileCount = updated?.fileCount }
                     error = nil
                 } catch is CancellationError {
                     return
@@ -68,7 +104,7 @@ private final class IndexedFolderSnapshot: ObservableObject {
                 loading = false
             }
             do {
-                try await Task.sleep(for: .seconds(1))
+                try await Task.sleep(for: .seconds(2))
             } catch {
                 return
             }
@@ -78,6 +114,7 @@ private final class IndexedFolderSnapshot: ObservableObject {
 
 struct IndexProgressStatus: View {
     @ObservedObject var model: SearchModel
+    var indexedFileCount: Int64? = nil
 
     private var title: String {
         if model.workingPath != nil { return "正在索引文件" }
@@ -93,6 +130,10 @@ struct IndexProgressStatus: View {
                 Text(title)
                     .fontWeight(.semibold)
                 Spacer()
+                if let indexedFileCount {
+                    Text("已索引 \(indexedFileCount.formatted()) 个文件")
+                        .help("当前可搜索索引中的文件总数，包含隐藏文件。")
+                }
                 if let progress = model.indexProgress {
                     Text("已扫描 \(progress.scannedItems.formatted()) 项")
                     if progress.totalScopes > 1 {

@@ -23,6 +23,7 @@ public struct IndexUpdate: Sendable {
     public let revision: UInt64
     public let progress: IndexProgress?
     public let ignoreRules: [IndexIgnoreRule]
+    public let recentFilePaths: [String]
 }
 
 public struct IndexProgress: Sendable {
@@ -40,6 +41,11 @@ public struct IndexProgress: Sendable {
 }
 
 public final class FileIndex: @unchecked Sendable {
+    private struct IgnoreRequest {
+        let rules: [IndexIgnoreRule]
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private struct ActiveRoot {
         let location: RootLocation
         let events: VolumeEvents
@@ -53,6 +59,8 @@ public final class FileIndex: @unchecked Sendable {
     private let url: URL
     private let queue = DispatchQueue(label: "everything_mac.Index", qos: .utility)
     private let eventQueue = DispatchQueue(label: "everything_mac.Events", qos: .utility)
+    private let ignoreRequestLock = NSLock()
+    private var ignoreRequests: [IgnoreRequest] = []
     private let onUpdate: @Sendable (IndexUpdate) -> Void
     private var store: IndexStore?
     private var active: [Int64: ActiveRoot] = [:]
@@ -60,6 +68,7 @@ public final class FileIndex: @unchecked Sendable {
     private var writerLock: Int32 = -1
     private var revision: UInt64 = 0
     private var scanProgress: IndexProgress?
+    private var recentFiles = RecentIndexFiles()
     private var lastProgressTime = DispatchTime.now()
     private var previousScopeUnits = 0
     private var ignoreRules: [IndexIgnoreRule] = []
@@ -301,23 +310,48 @@ public final class FileIndex: @unchecked Sendable {
 
     public func ignore(_ rules: [IndexIgnoreRule]) async throws {
         guard !rules.isEmpty else { return }
-        try await perform {
-            let store = try self.requireStore()
-            let roots = try store.roots()
-            let normalized = rules.filter { $0.path.hasPrefix("/") }.map(self.normalizeIgnoreRule)
-            let folders = Set(normalized.filter(\.isDirectory).map(\.path))
-            let edit = try folders.isEmpty ? nil : self.configurationURL.map {
-                try IgnoredFolderConfigurationEdit(at: $0, adding: folders)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let shouldSchedule = ignoreRequestLock.withLock {
+                let wasEmpty = ignoreRequests.isEmpty
+                ignoreRequests.append(IgnoreRequest(rules: rules, continuation: continuation))
+                return wasEmpty
             }
-            let (saved, suspended) = try self.withConfigurationUpdate(in: store, configurationEdit: edit?.fileEdit) {
-                for rule in normalized { try store.saveIgnoreRule(rule) }
-                let suspended = try self.removeIgnoredEntries(normalized, in: roots, store: store)
-                return (try store.ignoreRules(), suspended)
-            }
-            self.applyIgnoreRules(saved)
-            for id in suspended { self.active[id] = nil }
-            self.publish(store, changed: true)
+            if shouldSchedule { queue.async { self.applyPendingIgnores() } }
         }
+    }
+
+    private func applyPendingIgnores(scanning root: Int64? = nil) {
+        let requests = ignoreRequestLock.withLock {
+            let pending = ignoreRequests
+            ignoreRequests.removeAll()
+            return pending
+        }
+        guard !requests.isEmpty else { return }
+        let before = root.flatMap { try? store?.pendingDirectoryCount(in: $0) }
+        for request in requests {
+            request.continuation.resume(with: Result { try applyIgnore(request.rules) })
+        }
+        if let root, let before, let after = try? store?.pendingDirectoryCount(in: root) {
+            scanProgress?.discoveredUnits -= max(0, before - after)
+        }
+    }
+
+    private func applyIgnore(_ rules: [IndexIgnoreRule]) throws {
+        let store = try requireStore()
+        let roots = try store.roots()
+        let normalized = rules.filter { $0.path.hasPrefix("/") }.map(normalizeIgnoreRule)
+        let folders = Set(normalized.filter(\.isDirectory).map(\.path))
+        let edit = try folders.isEmpty ? nil : configurationURL.map {
+            try IgnoredFolderConfigurationEdit(at: $0, adding: folders)
+        }
+        let (saved, suspended) = try withConfigurationUpdate(in: store, configurationEdit: edit?.fileEdit) {
+            for rule in normalized { try store.saveIgnoreRule(rule) }
+            let suspended = try removeIgnoredEntries(normalized, in: roots, store: store)
+            return (try store.ignoreRules(), suspended)
+        }
+        applyIgnoreRules(saved)
+        for id in suspended { active[id] = nil }
+        publish(store, changed: true)
     }
 
     public func removeIgnore(_ rule: IndexIgnoreRule) async throws {
@@ -430,13 +464,21 @@ public final class FileIndex: @unchecked Sendable {
         try IndexedFolders.read(from: url, showHidden: showHidden, cancellation: cancellation)
     }
 
+    public func indexInventory(showHidden: Bool = false, cancellation: SearchCancellation = SearchCancellation()) throws -> IndexInventory {
+        try IndexedFolders.inventory(from: url, showHidden: showHidden, cancellation: cancellation)
+    }
+
     @discardableResult
     public func indexContents(in folder: URL? = nil, showHidden: Bool = false,
                               cancellation: SearchCancellation = SearchCancellation(),
-                              didIndexBatch: @Sendable (Int) -> Void = { _ in }) async throws -> Int {
+                              didIndexBatch: @Sendable (Int) -> Void = { _ in },
+                              didUpdateFiles: @Sendable ([String]) -> Void = { _ in }) async throws -> Int {
         let directory = try folder.map { try canonicalPath($0.path) }
         var processed = 0
         var after: ContentSource?
+        var files = RecentIndexFiles()
+        var nextFileUpdate = DispatchTime.now()
+        defer { didUpdateFiles(files.newestFirst) }
         while !cancellation.isCancelled {
             let sources = try ContentIndex.pending(at: url, after: after, directory: directory,
                                                    showHidden: showHidden, cancellation: cancellation)
@@ -444,6 +486,12 @@ public final class FileIndex: @unchecked Sendable {
             var extracted: [ExtractedContent] = []
             for source in sources {
                 if cancellation.isCancelled { break }
+                files.append(source.path)
+                let now = DispatchTime.now()
+                if now >= nextFileUpdate {
+                    didUpdateFiles(files.newestFirst)
+                    nextFileUpdate = now + .milliseconds(150)
+                }
                 extracted.append(autoreleasepool { ContentIndex.extract(source, cancellation: cancellation) })
             }
             let batch = extracted
@@ -484,6 +532,7 @@ public final class FileIndex: @unchecked Sendable {
 
     private func withScanProgress(totalScopes: Int, in store: IndexStore, work: () throws -> Void) rethrows {
         scanProgress = IndexProgress(totalScopes: totalScopes)
+        recentFiles = RecentIndexFiles()
         lastProgressTime = .now()
         previousScopeUnits = 0
         publish(store)
@@ -507,10 +556,14 @@ public final class FileIndex: @unchecked Sendable {
         scanProgress?.scannedItems += count
         scanProgress?.completedUnits += 1
         scanProgress?.discoveredUnits += discovered
+        publishProgressIfDue(in: store)
+    }
+
+    private func publishProgressIfDue(in store: IndexStore, filePath: String? = nil) {
         let now = DispatchTime.now()
         if now.uptimeNanoseconds - lastProgressTime.uptimeNanoseconds >= 150_000_000 {
             lastProgressTime = now
-            publish(store)
+            publish(store, working: filePath.map { ($0 as NSString).deletingLastPathComponent })
         }
     }
 
@@ -729,6 +782,7 @@ public final class FileIndex: @unchecked Sendable {
                                          publishPartial: searchable && !overlapping, in: store)
                 connection.lastScan = Date()
             }
+            guard !isIgnored(root.path) else { return false }
             active[root.id] = connection
             publish(store)
             return true
@@ -738,18 +792,23 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private func scanSavedDirectories(by scanner: DirectoryReconciler, rootEntry: Int64, connection: ActiveRoot,
+    private func scanSavedDirectories(by initialScanner: DirectoryReconciler, rootEntry: Int64, connection: ActiveRoot,
                                       publishPartial: Bool, in store: IndexStore) throws {
         try store.database.execute("PRAGMA synchronous = FULL")
         defer { try? store.database.execute("PRAGMA synchronous = NORMAL") }
 
         var nextResultRefresh = DispatchTime.now()
         while true {
+            // Apply interactive exclusions between committed scan batches on the writer queue.
+            applyPendingIgnores(scanning: initialScanner.root)
+            guard !isIgnored(connection.location.path) else { return }
+            let scanner = reconciler(initialScanner.root, connection: connection, store: store)
             let batch = try store.database.transaction {
                 let deadline = DispatchTime.now() + .seconds(2)
                 var next = try store.nextPendingDirectory(in: scanner.root)
                 for _ in 0..<128 {
                     guard let directory = next else { break }
+                    scanProgress?.currentPath = directory.path
                     let result = try scanner.reconcileDirectory(directory)
                     try store.enqueueDirectories(result.children, in: scanner.root)
                     try store.consumeDirectory(directory.id)
@@ -863,7 +922,11 @@ public final class FileIndex: @unchecked Sendable {
 
     private func reconciler(_ id: Int64, connection: ActiveRoot, store: IndexStore) -> DirectoryReconciler {
         DirectoryReconciler(store: store, root: id, location: connection.location,
-                            excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions)
+                            excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions,
+                            willIndexFile: { path in
+                                self.recentFiles.append(path)
+                                self.publishProgressIfDue(in: store, filePath: path)
+                            })
     }
 
     private func saveRoot(_ id: Int64, connection: ActiveRoot, available: Bool = true, store: IndexStore) throws {
@@ -926,7 +989,7 @@ public final class FileIndex: @unchecked Sendable {
                                   warning: ignored ? "此目录已被忽略。" : $0.warning)
             },
             workingPath: scanProgress?.currentPath ?? working, revision: revision, progress: scanProgress,
-            ignoreRules: ignoreRules
+            ignoreRules: ignoreRules, recentFilePaths: recentFiles.newestFirst
         ))
     }
 }
