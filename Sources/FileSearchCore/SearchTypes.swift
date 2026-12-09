@@ -7,7 +7,7 @@ public enum FileKind: Int, Sendable {
     case other
 }
 
-public struct SearchResult: Identifiable, Sendable {
+public struct SearchResult: Identifiable, Equatable, Sendable {
     public let id: Int64
     public let name: String
     public let path: String

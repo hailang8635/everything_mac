@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import FileSearchCore
 
@@ -158,6 +159,15 @@ struct FileIndexTests {
         #expect(Set(["node_modules", "site-packages", ".venv"]).isSubset(of: Set(defaults.ignoredDirectoryNames)))
         #expect(!defaults.priorityFolders.contains("/Applications"))
         #expect(defaults.priorityFolders.contains("~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/"))
+        let weChat = "~/Library/Containers/com.tencent.xinWeChat/Data"
+        #expect(defaults.priorityFolders.contains(weChat))
+        #expect(!defaults.priorityFolders.contains(weChat + "/Documents"))
+        let excluded = IndexExclusions(defaults.ignoredPaths, directoryNames: defaults.ignoredDirectoryNames)
+        let weChatPath = IndexConfiguration.normalizedDirectoryPath(weChat)
+        #expect(!excluded.excludes(weChatPath))
+        #expect(!defaults.ignoredFolderPaths.map(IndexConfiguration.normalizedDirectoryPath).contains {
+            containsPath($0, weChatPath)
+        })
         var customized = defaults
         customized.ignoredPaths = [general.path + "/everything-ignore.*"]
         customized.maintenanceIntervalSeconds = 45
@@ -439,6 +449,36 @@ struct FileIndexTests {
             try paths(in: dailyLog) == [addedPath, textPath]
         }
         #expect(try logs("incremental") == [dailyLog])
+    }
+
+    @Test func testIncrementalCheckpointsDoNotPublishUnchangedResultsOrScanProgress() async throws {
+        let fixture = try Fixture()
+        let root = URL(fileURLWithPath: try canonicalPath(fixture.root.path), isDirectory: true)
+        let ignored = root.appendingPathComponent("ignored-event.txt")
+        let updates = OSAllocatedUnfairLock(initialState: [IndexUpdate]())
+        let index = FileIndex(database: fixture.database) { update in
+            updates.withLock { $0.append(update) }
+        }
+        try await index.start(defaultRoots: [fixture.root], ignoredPaths: [ignored.path])
+
+        let store = try IndexStore(url: fixture.database)
+        let checkpoint = try store.roots().first?.event ?? 0
+        let updateCount = updates.withLock { $0.count }
+        try fixture.run("/usr/bin/touch", ignored.path)
+        try await eventually("忽略文件的事件仍应保存检查点") {
+            try (store.roots().first?.event ?? 0) > checkpoint
+        }
+        try await index.start()
+        #expect(updates.withLock { $0.count } == updateCount)
+
+        try fixture.run("/usr/bin/touch", fixture.root.appendingPathComponent("new-visible.txt").path)
+        try await eventually("真正的新文件应通知搜索界面") {
+            try updates.withLock { $0.count > updateCount } && index.search("new-visible").results.count == 1
+        }
+        let incremental = updates.withLock { Array($0.dropFirst(updateCount)) }
+        #expect(incremental.allSatisfy { $0.workingPath == nil && $0.progress == nil })
+        #expect(try index.search("new-visible").results.map(\.name) == ["new-visible.txt"])
+        await index.stop()
     }
 
     @Test func testSizeDateAndNameSortingAcrossPages() async throws {

@@ -10,7 +10,7 @@ public struct IndexFailure: LocalizedError {
     public var errorDescription: String? { message }
 }
 
-public struct RootStatus: Identifiable, Sendable {
+public struct RootStatus: Identifiable, Equatable, Sendable {
     public let id: Int64
     public let path: String
     public let available: Bool
@@ -26,7 +26,7 @@ public struct IndexUpdate: Sendable {
     public let recentFilePaths: [String]
 }
 
-public struct IndexProgress: Sendable {
+public struct IndexProgress: Equatable, Sendable {
     public let totalScopes: Int
     public internal(set) var completedScopes = 0
     public internal(set) var scannedItems = 0
@@ -897,23 +897,27 @@ public final class FileIndex: @unchecked Sendable {
             var indexedPaths: [String] = []
             var scanner = reconciler(id, connection: connection, store: store)
             scanner.didWriteFile = { indexedPaths.append($0) }
-            let suspended = try store.database.transaction {
+            let (entriesChanged, suspended) = try store.database.transaction {
                 let entry = try store.rootEntry(id)
+                let before = store.database.totalChangedRows
                 for path in work.keys.sorted() {
                     let directory = try scanner.nearestIndexedDirectory(
                         to: path, startingAt: entry, recursive: work[path] == true
                     )
                     try scanner.reconcile(directory)
                 }
+                let entriesChanged = store.database.totalChangedRows != before
                 try saveRoot(id, connection: connection, store: store)
-                return work.isEmpty ? [] : try suspendCoveredRoots(by: scanner, entry: entry, in: store)
+                let suspended = work.isEmpty ? [] : try suspendCoveredRoots(by: scanner, entry: entry, in: store)
+                return (entriesChanged, suspended)
             }
             if !indexedPaths.isEmpty {
                 IndexFileLog(in: logDirectory, kind: .incremental, onError: onLogError).append(indexedPaths)
+                for path in indexedPaths { recentFiles.append(path) }
             }
             for descendant in suspended { active[descendant] = nil }
             active[id] = connection
-            if !work.isEmpty { publish(store, changed: true) }
+            if entriesChanged || !suspended.isEmpty { publish(store, changed: true) }
         } catch {
             if let root = try? store.roots().first(where: { $0.id == id }) {
                 fail(root, in: store, error: error)
@@ -970,7 +974,8 @@ public final class FileIndex: @unchecked Sendable {
                             excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions,
                             homeLibraryPath: homeLibraryPath,
                             willIndexFile: { path in
-                                recordFile?(path)
+                                guard let recordFile else { return }
+                                recordFile(path)
                                 self.recentFiles.append(path)
                                 self.publishProgressIfDue(in: store, filePath: path)
                             })

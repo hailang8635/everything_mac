@@ -71,6 +71,7 @@ final class SQLiteConnection {
 
     var lastInsertID: Int64 { sqlite3_last_insert_rowid(handle) }
     var changedRows: Int32 { sqlite3_changes(handle) }
+    var totalChangedRows: Int64 { sqlite3_total_changes64(handle) }
 
     func failure(_ code: Int32) -> SQLiteFailure {
         SQLiteFailure(code: code, message: String(cString: sqlite3_errmsg(handle)))

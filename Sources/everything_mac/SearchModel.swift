@@ -66,8 +66,9 @@ final class SearchModel: ObservableObject {
     private var pageCursor: SearchCursor?
     private var searchTask: Task<Void, Never>?
     private var cancellation: SearchCancellation?
+    private var indexRefreshTask: Task<Void, Never>?
+    private var needsIndexRefresh = false
     private var contentToken: SearchCancellation?
-    private var lastContentRefresh = Date.distantPast
     private var lastMetadataFilePaths: [String] = []
     private var hasReportedIndexLogError = false
     private let diskAccessIntroKey = "EverythingMacDiskAccessIntroCompleted"
@@ -228,20 +229,21 @@ final class SearchModel: ObservableObject {
     private func apply(_ update: IndexUpdate) {
         guard update.revision >= indexRevision else { return }
         ready = true
-        roots = update.roots
-        ignoreRules = update.ignoreRules
-        workingPath = update.workingPath
-        indexProgress = update.progress
+        if roots != update.roots { roots = update.roots }
+        if ignoreRules != update.ignoreRules { ignoreRules = update.ignoreRules }
+        if workingPath != update.workingPath { workingPath = update.workingPath }
+        if indexProgress != update.progress { indexProgress = update.progress }
         if lastMetadataFilePaths != update.recentFilePaths {
             lastMetadataFilePaths = update.recentFilePaths
             progressFilePaths = update.recentFilePaths
         }
-        if let progress = update.progress, progress.completedScopes == progress.totalScopes, progress.scannedItems > 0 {
+        if let progress = update.progress, progress.completedScopes == progress.totalScopes,
+           progress.scannedItems > 0, lastIndexProgress != progress {
             lastIndexProgress = progress
         }
         if indexRevision != update.revision {
             indexRevision = update.revision
-            refresh()
+            scheduleIndexRefresh()
         }
     }
 
@@ -283,17 +285,13 @@ final class SearchModel: ObservableObject {
         processedContents = 0
         progressFilePaths = []
         contentIndexSummary = nil
-        lastContentRefresh = .distantPast
         let index = index
         let includeHidden = showHidden
         let didIndexBatch: @Sendable (Int) -> Void = { [weak self] count in
             Task { @MainActor in
                 guard let self, self.contentToken === token else { return }
                 self.processedContents += count
-                guard self.searchContents, !self.query.isEmpty,
-                      Date().timeIntervalSince(self.lastContentRefresh) >= 0.5 else { return }
-                self.lastContentRefresh = Date()
-                self.refresh()
+                if self.searchContents && !self.query.isEmpty { self.scheduleIndexRefresh() }
             }
         }
         let didUpdateFiles: @Sendable ([String]) -> Void = { [weak self] paths in
@@ -323,7 +321,7 @@ final class SearchModel: ObservableObject {
             } else if let processed {
                 self.contentIndexSummary = "正文索引完成 · 本次处理 \(processed.formatted()) 个文件"
             }
-            if self.searchContents && !self.query.isEmpty { self.refresh() }
+            if self.searchContents && !self.query.isEmpty { self.scheduleIndexRefresh() }
         }
     }
 
@@ -442,21 +440,42 @@ final class SearchModel: ObservableObject {
     }
 
     func refresh(newQuery: Bool = false) {
+        needsIndexRefresh = false
+        indexRefreshTask?.cancel()
+        indexRefreshTask = nil
         pageCursor = nil
-        hasMore = false
+        if hasMore { hasMore = false }
         if newQuery {
-            results = []
-            selection.removeAll()
+            if !results.isEmpty { results = [] }
+            if !selection.isEmpty { selection.removeAll() }
         }
         request(after: nil, debounce: newQuery)
     }
 
+    private func scheduleIndexRefresh() {
+        needsIndexRefresh = true
+        startPendingIndexRefresh()
+    }
+
+    private func startPendingIndexRefresh() {
+        guard needsIndexRefresh, searchTask == nil, indexRefreshTask == nil else { return }
+        indexRefreshTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.indexRefreshTask = nil
+            guard self.searchTask == nil, self.needsIndexRefresh else { return }
+            self.needsIndexRefresh = false
+            self.request(after: nil, debounce: false, inBackground: true)
+        }
+    }
+
     func loadMore() {
         guard !searching, let pageCursor else { return }
+        if searchTask != nil { needsIndexRefresh = true }
         request(after: pageCursor, debounce: false)
     }
 
-    private func request(after cursor: SearchCursor?, debounce: Bool) {
+    private func request(after cursor: SearchCursor?, debounce: Bool, inBackground: Bool = false) {
         guard ready else { return }
         searchTask?.cancel()
         cancellation?.cancel()
@@ -476,31 +495,48 @@ final class SearchModel: ObservableObject {
         }
         let ordering = primary.map { SearchOrdering(field: field, ascending: $0.order == .forward) } ?? .recentFirst
         let index = index
-        searching = true
+        let targetCount = inBackground ? max(200, results.count) : 200
+        if !inBackground && !searching { searching = true }
         searchTask = Task { [weak self] in
+            defer {
+                if let self, self.cancellation === token {
+                    self.searchTask = nil
+                    if self.searching { self.searching = false }
+                    self.startPendingIndexRefresh()
+                }
+            }
             do {
                 if debounce { try await Task.sleep(nanoseconds: 45_000_000) }
-                let page = try await Task.detached(priority: .userInitiated) {
-                    try index.search(text, showHidden: includeHidden, searchContents: matchContents,
-                                     priorityFoldersWhenEmpty: priorityFolders,
-                                     ordering: ordering, after: cursor, cancellation: token)
+                let page = try await Task.detached(priority: inBackground ? .utility : .userInitiated) {
+                    var entries: [SearchResult] = []
+                    var seen: Set<SearchResult.ID> = []
+                    var next = cursor
+                    repeat {
+                        let page = try index.search(text, showHidden: includeHidden, searchContents: matchContents,
+                                                    priorityFoldersWhenEmpty: priorityFolders, ordering: ordering,
+                                                    after: next, limit: targetCount - entries.count, cancellation: token)
+                        entries.append(contentsOf: page.results.filter { seen.insert($0.id).inserted })
+                        next = page.next
+                    } while entries.count < targetCount && next != nil
+                    return (results: entries, next: next)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 let visible = withoutPendingIgnores(page.results)
                 if cursor == nil {
-                    let retained = selection.intersection(visible.map(\.id))
-                    results = visible
-                    if selection != retained { selection = retained }
+                    if results != visible {
+                        results = visible
+                        let retained = selection.intersection(visible.map(\.id))
+                        if selection != retained { selection = retained }
+                    }
                 } else {
                     let displayed = Set(results.map(\.id))
-                    results.append(contentsOf: visible.filter { !displayed.contains($0.id) })
+                    let additional = visible.filter { !displayed.contains($0.id) }
+                    if !additional.isEmpty { results.append(contentsOf: additional) }
                 }
                 pageCursor = page.next
-                hasMore = page.next != nil
-                searching = false
+                if hasMore != (page.next != nil) { hasMore = page.next != nil }
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                searching = false
                 errorMessage = error.localizedDescription
             }
         }

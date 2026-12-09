@@ -73,7 +73,8 @@
     ".mypy_cache",
     ".tmp",
     ".git",
-    ".build"
+    ".build",
+    "plugins"
   ],
   "ignoredFolderPaths": [
     "/ignoredFolderPaths填具体文件夹的完整路径，忽略该文件夹及其子目录",
@@ -100,7 +101,14 @@
     "~/.workbuddy/app/CodeCache",
     "~/.qclaw/compile-cache",
     "~/go/pkg/mod",
-    "~/.cursor/extensions"
+    "~/.cursor/extensions",
+    "~/Library/Application Support/LarkInternational/",
+    "~/Library/Application Support/Codex/Cache",
+    "~/Library/Application Support/Doubao/Default/WebStorage/",
+    "~/Library/Application Support/LarkShell",
+    "~/Library/Application Support/360Teams/Cache",
+    "~/Library/Application Support/WorkBuddyExtension/",
+    "~/Library/Application Support/Codex-Work/artifact-sessions"
   ],
   "indexWholeDisk": true,
   "maintenanceIntervalSeconds": 300,
@@ -111,7 +119,7 @@
     "~/Music",
     "~/Pictures",
     "~/Movies",
-    "~/Library/Containers/com.tencent.xinWeChat/Data/Documents",
+    "~/Library/Containers/com.tencent.xinWeChat/Data",
     "~/Library/Containers/com.kingsoft.wpsoffice.mac/Data/Documents",
     "~/Library/Containers/com.kingsoft.wpsoffice.mac.global/Data/Documents",
     "~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/",

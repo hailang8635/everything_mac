@@ -95,13 +95,13 @@ private final class IndexedFolderSnapshot: ObservableObject {
                     try Task.checkCancellation()
                     if let updated, folders != updated.folders { folders = updated.folders }
                     if fileCount != updated?.fileCount { fileCount = updated?.fileCount }
-                    error = nil
+                    if error != nil { error = nil }
                 } catch is CancellationError {
                     return
                 } catch {
                     self.error = error.localizedDescription
                 }
-                loading = false
+                if loading { loading = false }
             }
             do {
                 try await Task.sleep(for: .seconds(2))
@@ -147,13 +147,7 @@ struct IndexProgressStatus: View {
             }
             .monospacedDigit()
             if model.isIndexingFiles || model.indexingContents {
-                if let progress = model.indexProgress, progress.completedUnits > 0 {
-                    ProgressView(value: Double(progress.completedUnits), total: Double(progress.discoveredUnits))
-                        .accessibilityLabel("文件索引进度")
-                } else {
-                    ProgressView()
-                        .accessibilityLabel(title)
-                }
+                IndexProgressBar(progress: model.indexProgress, label: title)
             }
             if let path = model.indexProgress?.currentPath ?? model.workingPath {
                 Text(path)
@@ -162,8 +156,24 @@ struct IndexProgressStatus: View {
                     .help(path)
             }
         }
-        .progressViewStyle(.linear)
         .font(.callout)
         .foregroundStyle(.secondary)
+    }
+}
+
+struct IndexProgressBar: View {
+    let progress: IndexProgress?
+    let label: String
+
+    var body: some View {
+        Group {
+            if let progress, progress.completedUnits > 0 {
+                ProgressView(value: Double(progress.completedUnits), total: Double(progress.discoveredUnits))
+            } else {
+                ProgressView()
+            }
+        }
+        .progressViewStyle(.linear)
+        .accessibilityLabel(label)
     }
 }

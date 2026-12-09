@@ -12,13 +12,8 @@ struct SearchView: View {
         VStack(spacing: 0) {
             searchBar
             Divider()
-            if model.isIndexingFiles || model.indexingContents {
-                IndexProgressStatus(model: model)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                Divider()
-            }
             results
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             statusBar
         }
@@ -90,7 +85,7 @@ struct SearchView: View {
                 .help("搜索已建立的纯文本、Markdown、源码和有文字层的 PDF 正文索引。通过「索引」菜单手动建立。")
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .frame(height: 60)
     }
 
     private var ignoreRulesSheet: some View {
@@ -267,7 +262,19 @@ struct SearchView: View {
             if !model.pendingIgnoreRules.isEmpty {
                 Text("正在保存忽略规则…")
             }
-            if model.indexingContents && (model.indexProgress != nil || model.workingPath != nil) {
+            if model.isIndexingFiles {
+                IndexProgressBar(progress: model.indexProgress, label: "文件索引进度")
+                    .frame(width: 84)
+                if let progress = model.indexProgress {
+                    Text("已扫描 \(progress.scannedItems.formatted()) 项")
+                        .monospacedDigit()
+                        .help(progress.currentPath ?? "正在索引文件")
+                } else {
+                    Text("正在索引文件")
+                }
+            } else if model.indexingContents {
+                IndexProgressBar(progress: nil, label: "正文索引进度")
+                    .frame(width: 84)
                 Text("正在索引正文")
             } else if let summary = model.contentIndexSummary {
                 Text(summary)
