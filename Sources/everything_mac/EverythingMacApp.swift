@@ -51,6 +51,7 @@ struct EverythingMacApp: App {
             NSApp.activate()
             openWindow(id: "index-progress")
         }
+        Button("打开索引日志目录…") { model.openIndexLogs() }
         Divider()
         Button("索引全部文件") {
             focusSearch()

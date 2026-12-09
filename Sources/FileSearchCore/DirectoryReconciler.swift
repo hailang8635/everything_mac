@@ -16,6 +16,7 @@ struct DirectoryReconciler {
     let ignored: Set<String>
     let configuration: IndexExclusions
     var willIndexFile: ((String) -> Void)? = nil
+    var didWriteFile: ((String) -> Void)? = nil
 
     func reconcile(_ start: IndexedDirectory, didScan: ((String, Int, Int) -> Void)? = nil) throws {
         var pending = [start]
@@ -60,6 +61,7 @@ struct DirectoryReconciler {
                     || old.entry.changedMilliseconds != entry.changedMilliseconds
                     || old.entry.accessedMilliseconds != entry.accessedMilliseconds {
                     try store.updateMetadata(old.id, entry: entry)
+                    if entry.kind == .file { didWriteFile?(childPath) }
                 }
                 if entry.kind == .directory && (directory.recursive || old.blocked || visibilityChanged) {
                     children.append(IndexedDirectory(id: old.id, path: childPath, recursive: true, hidden: entry.hidden))
@@ -68,6 +70,7 @@ struct DirectoryReconciler {
             }
             if let old { try store.removeTree(old.id) }
             let id = try store.insert(entry, parent: directory.id, root: root)
+            if entry.kind == .file { didWriteFile?(childPath) }
             if entry.kind == .directory {
                 children.append(IndexedDirectory(id: id, path: childPath, recursive: true, hidden: entry.hidden))
             }

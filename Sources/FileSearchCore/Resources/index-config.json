@@ -1,5 +1,6 @@
 {
   "ignoredPaths": [
+    "ignoredPaths 可匹配文件或文件夹，支持 *、? 等通配符",
     "/System/Volumes/Data/System",
     "/System/Volumes/Preboot",
     "/System/Volumes/Recovery",
@@ -34,15 +35,40 @@
     "/opt/homebrew",
     "/Library/Developer/CommandLineTools",
     "~/.m2",
-    "~/.cache"
+    "~/.cache",
+    "~/Library/Application Support/bilibili/Cache/Cache_Data",
+    "~/Library/Containers/com.tencent.yuanbao/Data",
+    "~/.workbuddy/app/CodeCache"
   ],
   "ignoredDirectoryNames": [
     "node_modules",
     "site-packages",
-    ".venv"
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".tmp",
+    ".git",
+    ".build"
   ],
-  "ignoredFolderPaths": [],
+  "ignoredFolderPaths": [
+    "ignoredFolderPaths 填具体文件夹的完整路径，忽略该文件夹及其子目录",
+    "/Library/Preferences",
+    "~/Pictures/Photos Library.photoslibrary",
+    "/private/tmp/aha-atrpc-ipgUZP",
+    "/Library/Apple/Library/Bundles/InputAlternatives.bundle",
+    "/pkg",
+    "/private",
+    "/sbin",
+    "/Applications",
+    "/bin",
+    "/cores",
+    "/dev",
+    "/Volumes",
+    "/System"
+  ],
   "indexWholeDisk": true,
+  "maintenanceIntervalSeconds": 300,
   "priorityFolders": [
     "~/Desktop",
     "~/Documents",

@@ -151,20 +151,24 @@ struct FileIndexTests {
         let configURL = fixture.database.deletingLastPathComponent().appendingPathComponent("index-config.json")
         let defaults = try IndexConfiguration.load(at: configURL)
         #expect(defaults.indexWholeDisk)
+        #expect(defaults.maintenanceIntervalSeconds == 300)
         #expect(defaults.ignoredPaths.contains("/private/tmp/everything-ignore.*"))
         #expect(Set(["/Applications", "/opt/homebrew", "/Library/Developer/CommandLineTools", "~/.m2", "~/.cache"])
             .isSubset(of: Set(defaults.ignoredPaths)))
-        #expect(defaults.ignoredDirectoryNames == ["node_modules", ".venv"])
+        #expect(Set(["node_modules", "site-packages", ".venv"]).isSubset(of: Set(defaults.ignoredDirectoryNames)))
         #expect(!defaults.priorityFolders.contains("/Applications"))
         #expect(defaults.priorityFolders.contains("~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/"))
         var customized = defaults
         customized.ignoredPaths = [general.path + "/everything-ignore.*"]
+        customized.maintenanceIntervalSeconds = 45
         try JSONEncoder().encode(customized).write(to: configURL)
         let config = try IndexConfiguration.load(at: configURL)
+        #expect(config.maintenanceIntervalSeconds == 45)
 
         let progress = CapturedProgress()
         let index = FileIndex(database: fixture.database) { progress.append($0.progress) }
-        try await index.start(defaultRoots: [preferred], diskRoots: [general], ignoredPaths: config.ignoredPaths)
+        try await index.start(defaultRoots: [preferred], diskRoots: [general], ignoredPaths: config.ignoredPaths,
+                              maintenanceIntervalSeconds: config.maintenanceIntervalSeconds)
         #expect(progress.records.first(where: { $0.completedScopes == 1 })?.currentPath == (try canonicalPath(preferred.path)))
         #expect(Set(try index.search("disk-").results.map(\.name)) == ["disk-priority.txt", "disk-general.txt"])
         await index.stop()
@@ -381,6 +385,60 @@ struct FileIndexTests {
         let recentContent = try #require(contentActivity.latest)
         #expect(recentContent.count == 12)
         #expect(Set(recentContent).isSubset(of: files))
+    }
+
+    @Test func testIndexLogsRecordCommittedFilesForScanAndContentJobs() async throws {
+        struct LogEntry: Decodable { let path: String }
+
+        let fixture = try Fixture()
+        let ignored = try fixture.directory("ignored")
+        try fixture.write("skipped.txt", in: ignored)
+        try fixture.write("empty.txt")
+        let textFile = fixture.root.appendingPathComponent("with\nnewline.txt")
+        try Data("Searchable body".utf8).write(to: textFile)
+        let textPath = try canonicalPath(textFile.path)
+        let emptyPath = try canonicalPath(fixture.root.appendingPathComponent("empty.txt").path)
+        let index = FileIndex(database: fixture.database)
+
+        func logs(_ mode: String) throws -> [URL] {
+            try files.contentsOfDirectory(at: index.logDirectory, includingPropertiesForKeys: nil)
+                .filter {
+                    let filename = $0.deletingPathExtension().lastPathComponent
+                    return $0.pathExtension == "jsonl" && (filename.contains("-\(mode)-") || filename.hasSuffix("-\(mode)"))
+                }
+        }
+
+        func paths(in log: URL) throws -> Set<String> {
+            let text = try String(contentsOf: log, encoding: .utf8)
+            return Set(try text.split(separator: "\n").map {
+                try JSONDecoder().decode(LogEntry.self, from: Data($0.utf8)).path
+            })
+        }
+
+        try await index.start(defaultRoots: [fixture.root], ignoredPaths: [ignored.path])
+        let first = try #require(try logs("files").first)
+        #expect(try paths(in: first) == [textPath, emptyPath])
+        try await index.indexFolder(fixture.root)
+        #expect(try logs("files").count == 2)
+
+        try await index.indexContents()
+        let content = try #require(try logs("content").first)
+        #expect(try paths(in: content) == [textPath])
+
+        let added = fixture.root.appendingPathComponent("new-event.txt")
+        try fixture.run("/usr/bin/touch", added.path)
+        let addedPath = try canonicalPath(added.path)
+        try await eventually("增量日志应记录新增文件的路径") {
+            try logs("incremental").contains { try paths(in: $0).contains(addedPath) }
+        }
+        let dailyLog = try #require(try logs("incremental").first)
+        #expect(try paths(in: dailyLog) == [addedPath])
+
+        try fixture.run("/bin/sh", "-c", "printf ' more text' >> \"$1\"", "index-log-test", textFile.path)
+        try await eventually("增量日志应在同一份日志中记录新一批更新") {
+            try paths(in: dailyLog) == [addedPath, textPath]
+        }
+        #expect(try logs("incremental") == [dailyLog])
     }
 
     @Test func testSizeDateAndNameSortingAcrossPages() async throws {
@@ -759,7 +817,9 @@ struct FileIndexTests {
 
         let oldConfig = fixture.base.appendingPathComponent("index-config.json")
         try Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":[]}"#.utf8).write(to: oldConfig)
-        #expect(try IndexConfiguration.load(at: oldConfig).ignoredDirectoryNames == ["node_modules", ".venv"])
+        let legacy = try IndexConfiguration.load(at: oldConfig)
+        #expect(legacy.ignoredDirectoryNames == ["node_modules", "site-packages", ".venv"])
+        #expect(legacy.maintenanceIntervalSeconds == 300)
     }
 
     @Test func testConfigurationAcceptsBareDirectoryNamesInIgnoredPaths() throws {

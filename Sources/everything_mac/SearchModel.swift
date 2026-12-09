@@ -69,6 +69,7 @@ final class SearchModel: ObservableObject {
     private var contentToken: SearchCancellation?
     private var lastContentRefresh = Date.distantPast
     private var lastMetadataFilePaths: [String] = []
+    private var hasReportedIndexLogError = false
     private let diskAccessIntroKey = "EverythingMacDiskAccessIntroCompleted"
     private let indexDirectoryOverride = UserDefaults.standard.string(forKey: "EverythingMacIndexDirectory")
         ?? UserDefaults.standard.string(forKey: "FileLensIndexDirectory")
@@ -88,7 +89,13 @@ final class SearchModel: ObservableObject {
     }
     private lazy var index: FileIndex = {
         FileIndex(database: indexDirectory.appendingPathComponent(IndexDataDirectory.databaseName),
-                  configuration: configurationURL) { [weak self] update in
+                  configuration: configurationURL, onLogError: { [weak self] message in
+                      Task { @MainActor in
+                          guard let self, !self.hasReportedIndexLogError else { return }
+                          self.hasReportedIndexLogError = true
+                          self.errorMessage = message
+                      }
+                  }) { [weak self] update in
             Task { @MainActor in self?.apply(update) }
         }
     }()
@@ -120,7 +127,8 @@ final class SearchModel: ObservableObject {
             let config = try IndexConfiguration.load(at: prepareConfigurationURL())
             priorityFolders = config.priorityURLs()
             try await index.start(defaultRoots: priorityFolders, diskRoots: config.bootDiskRoots(),
-                                  ignoredPaths: config.ignoredPaths, ignoredDirectoryNames: config.ignoredDirectoryNames)
+                                  ignoredPaths: config.ignoredPaths, ignoredDirectoryNames: config.ignoredDirectoryNames,
+                                  maintenanceIntervalSeconds: config.maintenanceIntervalSeconds)
             ready = true
             refresh()
         } catch {
@@ -140,6 +148,18 @@ final class SearchModel: ObservableObject {
             } else {
                 NSWorkspace.shared.open(configurationURL)
             }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func openIndexLogs() {
+        do {
+            _ = try prepareConfigurationURL()
+            let directory = index.logDirectory
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            NSWorkspace.shared.open(directory)
         } catch {
             errorMessage = error.localizedDescription
         }

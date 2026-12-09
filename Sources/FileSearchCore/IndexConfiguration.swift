@@ -6,12 +6,15 @@ public struct IndexConfiguration: Codable, Sendable {
     public var priorityFolders: [String]
     public var ignoredPaths: [String]
     public var ignoredDirectoryNames: [String]
+    public var maintenanceIntervalSeconds: UInt32
     public private(set) var ignoredFolderPaths: [String] = []
 
-    private static let defaultIgnoredDirectoryNames = ["node_modules", ".venv"]
+    public static let defaultMaintenanceIntervalSeconds: UInt32 = 300
+    private static let defaultIgnoredDirectoryNames = ["node_modules", "site-packages", ".venv"]
 
     private enum CodingKeys: String, CodingKey {
         case indexWholeDisk, priorityFolders, ignoredPaths, ignoredDirectoryNames, ignoredFolderPaths
+        case maintenanceIntervalSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -19,6 +22,9 @@ public struct IndexConfiguration: Codable, Sendable {
         indexWholeDisk = try fields.decode(Bool.self, forKey: .indexWholeDisk)
         priorityFolders = try fields.decode([String].self, forKey: .priorityFolders)
         try Self.validatePriorityFolders(priorityFolders)
+        maintenanceIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .maintenanceIntervalSeconds)
+            ?? Self.defaultMaintenanceIntervalSeconds
+        try Self.validateMaintenanceInterval(maintenanceIntervalSeconds)
 
         var directories = try fields.decodeIfPresent([String].self, forKey: .ignoredDirectoryNames)
             ?? Self.defaultIgnoredDirectoryNames
@@ -52,6 +58,10 @@ public struct IndexConfiguration: Codable, Sendable {
         for path in paths where !isAbsolutePath(path) {
             throw IndexFailure("priorityFolders 的路径必须以 / 或 ~/ 开头：\(path)")
         }
+    }
+
+    static func validateMaintenanceInterval(_ seconds: UInt32) throws {
+        guard seconds > 0 else { throw IndexFailure("maintenanceIntervalSeconds 必须为正整数。") }
     }
 
     private static func isDirectoryName(_ name: String) -> Bool {

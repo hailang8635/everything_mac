@@ -185,8 +185,9 @@ enum ContentIndex {
         return text.isEmpty ? nil : text
     }
 
-    static func save(_ batch: [ExtractedContent], in database: SQLiteConnection) throws {
+    static func save(_ batch: [ExtractedContent], in database: SQLiteConnection) throws -> [String] {
         try database.transaction {
+            var indexedPaths: [String] = []
             let insert = try database.prepare("""
                 INSERT OR IGNORE INTO entry_contents(entry_id, body)
                 SELECT e.id, ? FROM entries e JOIN roots r ON r.id = e.root_id
@@ -209,8 +210,10 @@ enum ContentIndex {
                 if result.cacheResult {
                     try insert.bind([result.body.map(SQLiteValue.text) ?? .null] + identity)
                     _ = try insert.step()
+                    if result.body != nil && database.changedRows > 0 { indexedPaths.append(source.path) }
                 }
             }
+            return indexedPaths
         }
     }
 }

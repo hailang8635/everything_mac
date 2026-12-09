@@ -62,12 +62,14 @@ public final class FileIndex: @unchecked Sendable {
     private let ignoreRequestLock = NSLock()
     private var ignoreRequests: [IgnoreRequest] = []
     private let onUpdate: @Sendable (IndexUpdate) -> Void
+    private let onLogError: @Sendable (String) -> Void
     private var store: IndexStore?
     private var active: [Int64: ActiveRoot] = [:]
     private var maintenance: DispatchSourceTimer?
     private var writerLock: Int32 = -1
     private var revision: UInt64 = 0
     private var scanProgress: IndexProgress?
+    private var scanLog: IndexFileLog?
     private var recentFiles = RecentIndexFiles()
     private var lastProgressTime = DispatchTime.now()
     private var previousScopeUnits = 0
@@ -80,11 +82,22 @@ public final class FileIndex: @unchecked Sendable {
     private let excludedDirectory: String
     private let configurationURL: URL?
 
-    public init(database: URL, configuration: URL? = nil, onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
+    public convenience init(database: URL, configuration: URL? = nil,
+                            onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
+        self.init(database: database, configuration: configuration, onLogError: { _ in }, onUpdate: onUpdate)
+    }
+
+    public init(database: URL, configuration: URL? = nil, onLogError: @escaping @Sendable (String) -> Void,
+                onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
         url = database
         configurationURL = configuration
         excludedDirectory = database.deletingLastPathComponent().resolvingSymlinksInPath().path
+        self.onLogError = onLogError
         self.onUpdate = onUpdate
+    }
+
+    public var logDirectory: URL {
+        url.deletingLastPathComponent().appendingPathComponent("index-logs", isDirectory: true)
     }
 
     deinit {
@@ -93,9 +106,11 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func start(defaultRoots: [URL] = [], diskRoots: [URL] = [], ignoredPaths: [String] = [],
-                      ignoredDirectoryNames: [String] = []) async throws {
+                      ignoredDirectoryNames: [String] = [],
+                      maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds) async throws {
         try await perform { [self] in
             guard self.store == nil else { return }
+            try IndexConfiguration.validateMaintenanceInterval(maintenanceIntervalSeconds)
             try FileManager.default.createDirectory(
                 at: self.url.deletingLastPathComponent(), withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
@@ -139,7 +154,10 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
+            let seconds = Int(maintenanceIntervalSeconds)
+            let interval = DispatchTimeInterval.seconds(seconds)
+            timer.schedule(deadline: .now() + interval, repeating: interval,
+                           leeway: .milliseconds(min(5_000, seconds * 100)))
             timer.setEventHandler { [weak self] in self?.maintain() }
             self.maintenance = timer
             timer.resume()
@@ -474,6 +492,8 @@ public final class FileIndex: @unchecked Sendable {
                               didIndexBatch: @Sendable (Int) -> Void = { _ in },
                               didUpdateFiles: @Sendable ([String]) -> Void = { _ in }) async throws -> Int {
         let directory = try folder.map { try canonicalPath($0.path) }
+        let log = IndexFileLog(in: logDirectory, kind: .content, onError: onLogError)
+        log.begin()
         var processed = 0
         var after: ContentSource?
         var files = RecentIndexFiles()
@@ -496,10 +516,11 @@ public final class FileIndex: @unchecked Sendable {
             }
             let batch = extracted
             if !batch.isEmpty {
-                try await perform {
+                let indexedPaths = try await perform {
                     let store = try self.requireStore()
-                    try ContentIndex.save(batch, in: store.database)
+                    return try ContentIndex.save(batch, in: store.database)
                 }
+                log.append(indexedPaths)
                 processed += batch.count
                 didIndexBatch(batch.count)
             }
@@ -517,8 +538,8 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private func perform(_ operation: @escaping () throws -> Void) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+    private func perform<T>(_ operation: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             queue.async {
                 continuation.resume(with: Result(catching: operation))
             }
@@ -538,6 +559,7 @@ public final class FileIndex: @unchecked Sendable {
         publish(store)
         defer {
             scanProgress = nil
+            scanLog = nil
             publish(store)
         }
         try work()
@@ -797,12 +819,17 @@ public final class FileIndex: @unchecked Sendable {
         try store.database.execute("PRAGMA synchronous = FULL")
         defer { try? store.database.execute("PRAGMA synchronous = NORMAL") }
 
+        let log = scanLog ?? IndexFileLog(in: logDirectory, kind: .files, onError: onLogError)
+        if scanProgress != nil { scanLog = log }
+        log.begin()
         var nextResultRefresh = DispatchTime.now()
         while true {
             // Apply interactive exclusions between committed scan batches on the writer queue.
             applyPendingIgnores(scanning: initialScanner.root)
             guard !isIgnored(connection.location.path) else { return }
-            let scanner = reconciler(initialScanner.root, connection: connection, store: store)
+            var indexedPaths: [String] = []
+            let scanner = reconciler(initialScanner.root, connection: connection, store: store,
+                                     recordFile: { indexedPaths.append($0) })
             let batch = try store.database.transaction {
                 let deadline = DispatchTime.now() + .seconds(2)
                 var next = try store.nextPendingDirectory(in: scanner.root)
@@ -824,6 +851,7 @@ public final class FileIndex: @unchecked Sendable {
                 let suspended = try suspendCoveredRoots(by: scanner, entry: rootEntry, in: store)
                 return (finished: true, suspended: suspended)
             }
+            log.append(indexedPaths)
             for descendant in batch.suspended { active[descendant] = nil }
             let now = DispatchTime.now()
             if batch.finished || (publishPartial && now >= nextResultRefresh) {
@@ -855,7 +883,9 @@ public final class FileIndex: @unchecked Sendable {
                maximum > (connection.lastID ?? 0), maximum < UInt64.max {
                 connection.lastID = maximum
             }
-            let scanner = reconciler(id, connection: connection, store: store)
+            var indexedPaths: [String] = []
+            var scanner = reconciler(id, connection: connection, store: store)
+            scanner.didWriteFile = { indexedPaths.append($0) }
             let suspended = try store.database.transaction {
                 let entry = try store.rootEntry(id)
                 for path in work.keys.sorted() {
@@ -866,6 +896,9 @@ public final class FileIndex: @unchecked Sendable {
                 }
                 try saveRoot(id, connection: connection, store: store)
                 return work.isEmpty ? [] : try suspendCoveredRoots(by: scanner, entry: entry, in: store)
+            }
+            if !indexedPaths.isEmpty {
+                IndexFileLog(in: logDirectory, kind: .incremental, onError: onLogError).append(indexedPaths)
             }
             for descendant in suspended { active[descendant] = nil }
             active[id] = connection
@@ -920,10 +953,12 @@ public final class FileIndex: @unchecked Sendable {
         return work
     }
 
-    private func reconciler(_ id: Int64, connection: ActiveRoot, store: IndexStore) -> DirectoryReconciler {
+    private func reconciler(_ id: Int64, connection: ActiveRoot, store: IndexStore,
+                            recordFile: ((String) -> Void)? = nil) -> DirectoryReconciler {
         DirectoryReconciler(store: store, root: id, location: connection.location,
                             excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions,
                             willIndexFile: { path in
+                                recordFile?(path)
                                 self.recentFiles.append(path)
                                 self.publishProgressIfDue(in: store, filePath: path)
                             })
