@@ -283,7 +283,7 @@ struct SearchView: View {
                 Button {
                     model.showingFolders = true
                 } label: {
-                    Label("索引目录有提示", systemImage: "exclamationmark.triangle")
+                    Label("请查看文件夹状态(隐私与安全性-完全磁盘访问权限-添加everything_mac并打开权限)", systemImage: "exclamationmark.triangle")
                 }
                 .buttonStyle(.plain)
                 .help(root.warning ?? "")
