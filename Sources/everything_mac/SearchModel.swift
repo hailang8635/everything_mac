@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import FileSearchCore
 import SwiftUI
 
@@ -22,6 +23,7 @@ final class SearchModel: ObservableObject {
     @Published private(set) var savingPriorityFolders = false
     @Published private(set) var priorityEditorError: String?
     @Published var showingDiskAccess = false
+    @Published private(set) var diskAccessCheckFailed = false
     @Published var showHidden = false {
         didSet {
             if oldValue != showHidden {
@@ -71,7 +73,9 @@ final class SearchModel: ObservableObject {
     private var contentToken: SearchCancellation?
     private var lastMetadataFilePaths: [String] = []
     private var hasReportedIndexLogError = false
-    private let diskAccessIntroKey = "EverythingMacDiskAccessIntroCompleted"
+    private var checkedDiskAccessAtLaunch = false
+    private var awaitingDiskAccessSettings = false
+    private let diskAccessIsAvailable: () -> Bool
     private let indexDirectoryOverride = UserDefaults.standard.string(forKey: "EverythingMacIndexDirectory")
         ?? UserDefaults.standard.string(forKey: "FileLensIndexDirectory")
     private let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -101,23 +105,62 @@ final class SearchModel: ObservableObject {
         }
     }()
 
+    init(diskAccessIsAvailable: (() -> Bool)? = nil) {
+        self.diskAccessIsAvailable = diskAccessIsAvailable ?? Self.canReadProtectedDirectories
+    }
+
     func prepareLaunch() async {
-        if UserDefaults.standard.bool(forKey: diskAccessIntroKey) {
+        guard !checkedDiskAccessAtLaunch else { return }
+        checkedDiskAccessAtLaunch = true
+        if diskAccessIsAvailable() {
             await start()
         } else {
             showingDiskAccess = true
         }
     }
 
-    func openDiskAccessSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
-        NSWorkspace.shared.open(url)
+    private static func canReadProtectedDirectories() -> Bool {
+        let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
+        var found = false
+        // Check directory access without listing or reading protected files.
+        for name in ["Mail", "Messages", "Safari"] {
+            let path = library.appendingPathComponent(name, isDirectory: true).path
+            let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            if descriptor >= 0 {
+                Darwin.close(descriptor)
+                found = true
+            } else if errno != ENOENT && errno != ENOTDIR {
+                return false
+            }
+        }
+        return found
     }
 
-    func beginIndexing() {
-        UserDefaults.standard.set(true, forKey: diskAccessIntroKey)
+    func openDiskAccessSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+        let opened = NSWorkspace.shared.open(url)
+        awaitingDiskAccessSettings = showingDiskAccess && opened
+    }
+
+    func recheckDiskAccessAfterActivation() async {
+        guard awaitingDiskAccessSettings else { return }
+        await recheckDiskAccess()
+    }
+
+    func recheckDiskAccess() async {
+        guard showingDiskAccess else { return }
+        awaitingDiskAccessSettings = false
+        guard diskAccessIsAvailable() else {
+            diskAccessCheckFailed = true
+            return
+        }
+        await beginIndexing()
+    }
+
+    func beginIndexing() async {
+        awaitingDiskAccessSettings = false
         showingDiskAccess = false
-        Task { await start() }
+        await start()
     }
 
     func start() async {

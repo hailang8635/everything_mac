@@ -1,3 +1,4 @@
+import AppKit
 import FileSearchCore
 import QuickLook
 import SwiftUI
@@ -32,6 +33,9 @@ struct SearchView: View {
         .task {
             focus = .query
             await model.prepareLaunch()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.recheckDiskAccessAfterActivation() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusFileSearch)) { _ in
             focus = .query
@@ -124,14 +128,19 @@ struct SearchView: View {
     private var diskAccessSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("开启完全磁盘访问权限").font(.title2.bold())
-            Text("为 \(model.appName) 开启完全磁盘访问权限，以便索引微信、WPS 等受 macOS 保护的目录。")
-            Text("在系统设置的「隐私与安全性」→「完全磁盘访问权限」中添加并开启此应用。如果系统要求退出并重新打开应用，请按提示操作。")
+            Text("\(model.appName) 请求完全磁盘访问权限，用于索引微信、WPS 等受 macOS 保护的目录。")
+            Text("请在系统设置的「隐私与安全性」→「完全磁盘访问权限」中添加并开启此应用。返回应用后会重新检查。")
                 .foregroundStyle(.secondary)
+            if model.diskAccessCheckFailed {
+                Text("应用仍无法读取受保护目录。如果刚刚开启权限，请退出并重新打开应用。")
+                    .foregroundStyle(.secondary)
+            }
             HStack {
+                Button("暂不开启") { Task { await model.beginIndexing() } }
+                Spacer()
+                Button("重新检查") { Task { await model.recheckDiskAccess() } }
                 Button("打开系统设置") { model.openDiskAccessSettings() }
                     .keyboardShortcut(.defaultAction)
-                Spacer()
-                Button("开始索引") { model.beginIndexing() }
             }
         }
         .padding(22)
