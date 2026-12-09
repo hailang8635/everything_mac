@@ -63,6 +63,7 @@
     "~/.codex-work/plugins/cache",
     "~/.codex/plugins/cache",
     "~/workspace/webservice-test/out/artifacts"
+
   ],
   "ignoredDirectoryNames": [
     "node_modules",
@@ -112,6 +113,7 @@
   ],
   "indexWholeDisk": true,
   "maintenanceIntervalSeconds": 300,
+  "incrementalScanIntervalSeconds": 60,
   "priorityFolders": [
     "~/Desktop",
     "~/Documents",

@@ -153,6 +153,7 @@ struct FileIndexTests {
         let defaults = try IndexConfiguration.load(at: configURL)
         #expect(defaults.indexWholeDisk)
         #expect(defaults.maintenanceIntervalSeconds == 300)
+        #expect(defaults.incrementalScanIntervalSeconds == 60)
         #expect(defaults.ignoredPaths.contains("/private/tmp/everything-ignore.*"))
         #expect(Set(["/Applications", "/opt/homebrew", "/Library/Developer/CommandLineTools", "~/.m2", "~/.cache"])
             .isSubset(of: Set(defaults.ignoredPaths)))
@@ -478,6 +479,31 @@ struct FileIndexTests {
         let incremental = updates.withLock { Array($0.dropFirst(updateCount)) }
         #expect(incremental.allSatisfy { $0.workingPath == nil && $0.progress == nil })
         #expect(try index.search("new-visible").results.map(\.name) == ["new-visible.txt"])
+        await index.stop()
+    }
+
+    @Test func testTimedIncrementalScanBatchesNewFilesAndCommitsTheirCheckpoint() async throws {
+        let fixture = try Fixture()
+        let left = try fixture.directory("left")
+        let right = try fixture.directory("right")
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root], incrementalScanIntervalSeconds: 2)
+
+        let store = try IndexStore(url: fixture.database)
+        let checkpoint = try store.roots().first?.event ?? 0
+        let first = left.appendingPathComponent("batch-one.txt")
+        let second = right.appendingPathComponent("batch-two.txt")
+        try fixture.run("/usr/bin/touch", first.path)
+        try await Task.sleep(for: .milliseconds(350))
+        try fixture.run("/usr/bin/touch", second.path)
+        #expect(try index.search("batch-").results.isEmpty)
+        #expect(try (store.roots().first?.event ?? 0) == checkpoint)
+
+        try await eventually("到达增量间隔后，新文件与事件检查点应一起入库") {
+            let names = try index.search("batch-").results.map(\.name)
+            let saved = try store.roots().first?.event ?? 0
+            return Set(names) == [first.lastPathComponent, second.lastPathComponent] && saved > checkpoint
+        }
         await index.stop()
     }
 
@@ -891,6 +917,7 @@ struct FileIndexTests {
         let legacy = try IndexConfiguration.load(at: oldConfig)
         #expect(legacy.ignoredDirectoryNames == ["node_modules", "site-packages", ".venv"])
         #expect(legacy.maintenanceIntervalSeconds == 300)
+        #expect(legacy.incrementalScanIntervalSeconds == 60)
     }
 
     @Test func testConfigurationAcceptsBareDirectoryNamesInIgnoredPaths() throws {

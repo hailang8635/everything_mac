@@ -22,6 +22,8 @@ struct EverythingMacApp: App {
             CommandGroup(after: .textEditing) {
                 Button("聚焦搜索") { focusSearch() }
                     .keyboardShortcut("f", modifiers: .command)
+                Button("聚焦搜索栏") { focusSearch() }
+                    .keyboardShortcut("l", modifiers: .control)
                 Button("打开搜索窗口") { focusSearch() }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
             }

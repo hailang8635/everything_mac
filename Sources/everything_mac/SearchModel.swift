@@ -129,7 +129,8 @@ final class SearchModel: ObservableObject {
             priorityFolders = config.priorityURLs()
             try await index.start(defaultRoots: priorityFolders, diskRoots: config.bootDiskRoots(),
                                   ignoredPaths: config.ignoredPaths, ignoredDirectoryNames: config.ignoredDirectoryNames,
-                                  maintenanceIntervalSeconds: config.maintenanceIntervalSeconds)
+                                  maintenanceIntervalSeconds: config.maintenanceIntervalSeconds,
+                                  incrementalScanIntervalSeconds: config.incrementalScanIntervalSeconds)
             ready = true
             refresh()
         } catch {

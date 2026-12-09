@@ -7,14 +7,16 @@ public struct IndexConfiguration: Codable, Sendable {
     public var ignoredPaths: [String]
     public var ignoredDirectoryNames: [String]
     public var maintenanceIntervalSeconds: UInt32
+    public var incrementalScanIntervalSeconds: UInt32
     public private(set) var ignoredFolderPaths: [String] = []
 
     public static let defaultMaintenanceIntervalSeconds: UInt32 = 300
+    public static let defaultIncrementalScanIntervalSeconds: UInt32 = 60
     private static let defaultIgnoredDirectoryNames = ["node_modules", "site-packages", ".venv"]
 
     private enum CodingKeys: String, CodingKey {
         case indexWholeDisk, priorityFolders, ignoredPaths, ignoredDirectoryNames, ignoredFolderPaths
-        case maintenanceIntervalSeconds
+        case maintenanceIntervalSeconds, incrementalScanIntervalSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -25,6 +27,8 @@ public struct IndexConfiguration: Codable, Sendable {
         maintenanceIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .maintenanceIntervalSeconds)
             ?? Self.defaultMaintenanceIntervalSeconds
         try Self.validateMaintenanceInterval(maintenanceIntervalSeconds)
+        incrementalScanIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .incrementalScanIntervalSeconds)
+            ?? Self.defaultIncrementalScanIntervalSeconds
 
         var directories = try fields.decodeIfPresent([String].self, forKey: .ignoredDirectoryNames)
             ?? Self.defaultIgnoredDirectoryNames

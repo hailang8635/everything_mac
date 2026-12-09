@@ -56,6 +56,12 @@ public final class FileIndex: @unchecked Sendable {
         let requiresReconciliation: Bool
     }
 
+    private struct PendingChanges {
+        let token: UUID
+        var directories: [String: Bool] = [:]
+        var lastEvent: UInt64 = 0
+    }
+
     private let url: URL
     private let queue = DispatchQueue(label: "everything_mac.Index", qos: .utility)
     private let eventQueue = DispatchQueue(label: "everything_mac.Events", qos: .utility)
@@ -66,6 +72,8 @@ public final class FileIndex: @unchecked Sendable {
     private var store: IndexStore?
     private var active: [Int64: ActiveRoot] = [:]
     private var maintenance: DispatchSourceTimer?
+    private var incrementalScan: DispatchSourceTimer?
+    private var pendingChanges: [Int64: PendingChanges] = [:]
     private var writerLock: Int32 = -1
     private var revision: UInt64 = 0
     private var scanProgress: IndexProgress?
@@ -112,12 +120,14 @@ public final class FileIndex: @unchecked Sendable {
 
     deinit {
         maintenance?.cancel()
+        incrementalScan?.cancel()
         if writerLock >= 0 { close(writerLock) }
     }
 
     public func start(defaultRoots: [URL] = [], diskRoots: [URL] = [], ignoredPaths: [String] = [],
                       ignoredDirectoryNames: [String] = [],
-                      maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds) async throws {
+                      maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds,
+                      incrementalScanIntervalSeconds: UInt32 = 0) async throws {
         try await perform { [self] in
             guard self.store == nil else { return }
             try IndexConfiguration.validateMaintenanceInterval(maintenanceIntervalSeconds)
@@ -164,15 +174,23 @@ public final class FileIndex: @unchecked Sendable {
                 }
             }
 
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            let seconds = Int(maintenanceIntervalSeconds)
-            let interval = DispatchTimeInterval.seconds(seconds)
-            timer.schedule(deadline: .now() + interval, repeating: interval,
-                           leeway: .milliseconds(min(5_000, seconds * 100)))
-            timer.setEventHandler { [weak self] in self?.maintain() }
-            self.maintenance = timer
-            timer.resume()
+            self.maintenance = self.scheduleTimer(every: maintenanceIntervalSeconds) { [weak self] in self?.maintain() }
+            if incrementalScanIntervalSeconds > 0 {
+                self.incrementalScan = self.scheduleTimer(every: incrementalScanIntervalSeconds) { [weak self] in
+                    self?.applyPendingChanges()
+                }
+            }
         }
+    }
+
+    private func scheduleTimer(every seconds: UInt32, handler: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let interval = DispatchTimeInterval.seconds(Int(seconds))
+        timer.schedule(deadline: .now() + interval, repeating: interval,
+                       leeway: .milliseconds(min(5_000, Int(seconds) * 100)))
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        return timer
     }
 
     public func stop() async {
@@ -180,6 +198,9 @@ public final class FileIndex: @unchecked Sendable {
             queue.async {
                 self.maintenance?.cancel()
                 self.maintenance = nil
+                self.incrementalScan?.cancel()
+                self.incrementalScan = nil
+                self.pendingChanges.removeAll()
                 self.active.removeAll()
                 try? self.store?.database.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 self.store = nil
@@ -772,7 +793,7 @@ public final class FileIndex: @unchecked Sendable {
                 device: location.device, path: events.relativeRoot, since: since, queue: eventQueue
             ) { [weak self] batch in
                 guard let self else { return }
-                self.queue.async { self.apply(batch, to: rootID, token: token) }
+                self.queue.async { self.receive(batch, for: rootID, token: token) }
             }
             var connection = ActiveRoot(
                 location: location, events: events, watch: watch, token: token,
@@ -873,15 +894,40 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private func apply(_ batch: [FileEvent], to id: Int64, token: UUID) {
-        guard var connection = active[id], connection.token == token, let store else { return }
+    private func receive(_ batch: [FileEvent], for id: Int64, token: UUID) {
+        guard let connection = active[id], connection.token == token, let store else { return }
 
         let invalidHistory = kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
             | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged
         if batch.contains(where: { $0.has(invalidHistory) }) {
+            pendingChanges[id] = nil
             reconnect(id, in: store)
             return
         }
+
+        var changes = pendingChanges.removeValue(forKey: id) ?? PendingChanges(token: token)
+        if changes.token != token { changes = PendingChanges(token: token) }
+        changes.directories.merge(directories(in: batch, connection: connection)) { $0 || $1 }
+        let event = batch.lazy
+            .filter { !$0.has(kFSEventStreamEventFlagHistoryDone) && $0.id < UInt64.max }
+            .map(\.id).max() ?? 0
+        changes.lastEvent = max(changes.lastEvent, event)
+        if incrementalScan == nil {
+            apply(changes, to: id, in: store)
+        } else {
+            pendingChanges[id] = changes
+        }
+    }
+
+    private func applyPendingChanges() {
+        guard let store else { return }
+        let changes = pendingChanges
+        pendingChanges.removeAll(keepingCapacity: true)
+        for (root, batch) in changes { apply(batch, to: root, in: store) }
+    }
+
+    private func apply(_ changes: PendingChanges, to id: Int64, in store: IndexStore) {
+        guard var connection = active[id], connection.token == changes.token else { return }
 
         do {
             let scope = try RootLocation(path: connection.location.path)
@@ -889,10 +935,9 @@ public final class FileIndex: @unchecked Sendable {
                 reconnect(id, in: store)
                 return
             }
-            let work = directories(in: batch, connection: connection)
-            if let maximum = batch.lazy.filter({ !$0.has(kFSEventStreamEventFlagHistoryDone) }).map(\.id).max(),
-               maximum > (connection.lastID ?? 0), maximum < UInt64.max {
-                connection.lastID = maximum
+            let work = changes.directories
+            if changes.lastEvent > (connection.lastID ?? 0) {
+                connection.lastID = changes.lastEvent
             }
             var indexedPaths: [String] = []
             var scanner = reconciler(id, connection: connection, store: store)
