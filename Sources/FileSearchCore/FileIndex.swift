@@ -80,6 +80,7 @@ public final class FileIndex: @unchecked Sendable {
     private var priorityPaths: [String] = []
     private var automaticDiskPaths: Set<String> = []
     private let excludedDirectory: String
+    private let homeLibraryPath: String
     private let configurationURL: URL?
 
     public convenience init(database: URL, configuration: URL? = nil,
@@ -87,11 +88,20 @@ public final class FileIndex: @unchecked Sendable {
         self.init(database: database, configuration: configuration, onLogError: { _ in }, onUpdate: onUpdate)
     }
 
-    public init(database: URL, configuration: URL? = nil, onLogError: @escaping @Sendable (String) -> Void,
-                onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
+    public convenience init(database: URL, configuration: URL? = nil, onLogError: @escaping @Sendable (String) -> Void,
+                            onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
+        let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
+        self.init(database: database, configuration: configuration, homeLibraryPath: library.resolvingSymlinksInPath().path,
+                  onLogError: onLogError, onUpdate: onUpdate)
+    }
+
+    init(database: URL, configuration: URL? = nil, homeLibraryPath: String,
+         onLogError: @escaping @Sendable (String) -> Void = { _ in },
+         onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
         url = database
         configurationURL = configuration
         excludedDirectory = database.deletingLastPathComponent().resolvingSymlinksInPath().path
+        self.homeLibraryPath = homeLibraryPath
         self.onLogError = onLogError
         self.onUpdate = onUpdate
     }
@@ -128,6 +138,7 @@ public final class FileIndex: @unchecked Sendable {
                 try self.registerDefaults(defaultRoots, in: store)
                 try self.registerDiskRoots(diskRoots, in: store)
                 self.automaticDiskPaths = try store.diskRoots()
+                try store.prepareHomeLibraryVisibility(at: self.homeLibraryPath)
                 roots = try self.orderedRoots(in: store)
             } catch {
                 close(lock)
@@ -957,6 +968,7 @@ public final class FileIndex: @unchecked Sendable {
                             recordFile: ((String) -> Void)? = nil) -> DirectoryReconciler {
         DirectoryReconciler(store: store, root: id, location: connection.location,
                             excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions,
+                            homeLibraryPath: homeLibraryPath,
                             willIndexFile: { path in
                                 recordFile?(path)
                                 self.recentFiles.append(path)

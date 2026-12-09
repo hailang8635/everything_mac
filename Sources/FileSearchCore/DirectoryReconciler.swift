@@ -15,6 +15,7 @@ struct DirectoryReconciler {
     let excluded: String
     let ignored: Set<String>
     let configuration: IndexExclusions
+    var homeLibraryPath: String? = nil
     var willIndexFile: ((String) -> Void)? = nil
     var didWriteFile: ((String) -> Void)? = nil
 
@@ -39,13 +40,14 @@ struct DirectoryReconciler {
         var children: [IndexedDirectory] = []
         try store.block(directory.id, false)
         var previous = try store.children(directory.id)
+        let inheritedHidden = directory.hidden && directory.path != homeLibraryPath
         for var entry in actual {
             let childPath = joinPath(directory.path, entry.name)
             guard childPath != excluded, !ignored.contains(childPath),
                   !configuration.matches(childPath, directoryName: entry.kind == .directory ? entry.name : nil),
                   entry.name != ".DS_Store" || entry.kind == .directory else { continue }
             if entry.kind == .file { willIndexFile?(childPath) }
-            entry.hidden = directory.hidden || entry.hidden
+            entry.hidden = inheritedHidden || entry.hidden
             let old = previous.removeValue(forKey: Data(entry.name.utf8))
             if let old, old.entry.kind == entry.kind, old.entry.inode == entry.inode {
                 if let indexedRead = old.indexedReadMilliseconds, entry.accessedMilliseconds == indexedRead {

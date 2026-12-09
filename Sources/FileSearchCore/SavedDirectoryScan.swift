@@ -28,6 +28,33 @@ extension IndexStore {
             """)
     }
 
+    func prepareHomeLibraryVisibility(at path: String) throws {
+        let applied = try database.prepare("SELECT 1 FROM index_settings WHERE name = 'homeLibraryVisibility' AND value = ?")
+        try applied.bind([.text(path)])
+        guard try !applied.step() else { return }
+
+        try database.transaction {
+            let hiddenDirectory = try database.prepare("SELECT 1 FROM entries WHERE id = ? AND kind = 2 AND hidden = 1")
+            for root in try roots() where root.path != path && containsPath(root.path, path) {
+                let scan = try savedScan(root.id)
+                guard scan != nil || root.event != nil, let id = try entryID(at: path, in: root) else { continue }
+                try hiddenDirectory.bind([.integer(id)])
+                guard try hiddenDirectory.step() else { continue }
+                let directory = IndexedDirectory(id: id, path: path, recursive: true, hidden: true)
+
+                if let scan, scan.completedAt == nil {
+                    // Pending descendants may still carry the old inherited visibility.
+                    try database.run("DELETE FROM pending_directories WHERE root_id = ? AND (path = ? OR instr(path, ?) = 1)",
+                                     [.integer(root.id), .text(path), .text(path + "/")])
+                    try enqueueDirectories([directory], in: root.id)
+                } else {
+                    try beginScan(root.id, at: directory, searchable: true)
+                }
+            }
+            try database.run("INSERT OR REPLACE INTO index_settings VALUES ('homeLibraryVisibility', ?)", [.text(path)])
+        }
+    }
+
     func savedScan(_ root: Int64) throws -> SavedDirectoryScan? {
         let statement = try database.prepare("SELECT completed_ms, searchable FROM directory_scans WHERE root_id = ?")
         try statement.bind([.integer(root)])

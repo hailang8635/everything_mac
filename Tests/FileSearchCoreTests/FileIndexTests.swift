@@ -690,6 +690,37 @@ struct FileIndexTests {
         #expect(try !store.database.prepare("SELECT 1 FROM entries WHERE name = '.DS_Store'").step())
     }
 
+    @Test func testHomeLibraryVisibilityRefreshesSavedIndexAndLiveChanges() async throws {
+        let fixture = try Fixture()
+        let library = try fixture.directory("Library")
+        let support = try fixture.directory("Application Support", under: library)
+        let hidden = try fixture.directory(".hidden", under: library)
+        let flagged = support.appendingPathComponent("flagged-library-probe.txt")
+        try fixture.write("existing-library-probe.sql", in: support)
+        try fixture.write("hidden-folder-library-probe.txt", in: hidden)
+        try fixture.write("flagged-library-probe.txt", in: support)
+        try fixture.run("/usr/bin/chflags", "hidden", library.path, flagged.path)
+
+        let legacy = FileIndex(database: fixture.database, homeLibraryPath: "")
+        try await legacy.start(defaultRoots: [fixture.root])
+        #expect(try legacy.search("library-probe").results.isEmpty)
+        let oldFile = try #require(try legacy.search("existing-library-probe", showHidden: true).results.first)
+        await legacy.stop()
+
+        let index = FileIndex(database: fixture.database, homeLibraryPath: try canonicalPath(library.path))
+        try await index.start(defaultRoots: [fixture.root])
+        #expect(try index.search("library-probe").results.map(\.id) == [oldFile.id])
+        #expect(try index.search("library-probe", showHidden: true).results.count == 3)
+        #expect(try index.search("Library").results.allSatisfy { $0.name != "Library" })
+
+        let incoming = support.appendingPathComponent("new-library-probe.sql")
+        try fixture.run("/usr/bin/touch", incoming.path)
+        try await eventually("Library 下新增的普通文件应进入默认搜索结果") {
+            try index.search("new-library-probe").results.map(\.name) == [incoming.lastPathComponent]
+        }
+        await index.stop()
+    }
+
     @Test func testRelaunchReplaysChangesToPersistedIndex() async throws {
         let fixture = try Fixture()
         try fixture.write("before-restart.txt")

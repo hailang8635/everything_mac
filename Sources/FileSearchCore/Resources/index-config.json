@@ -1,6 +1,6 @@
 {
   "ignoredPaths": [
-    "ignoredPaths 可匹配文件或文件夹，支持 *、? 等通配符",
+    "/ignoredPaths可匹配文件或文件夹支持通配符",
     "/System/Volumes/Data/System",
     "/System/Volumes/Preboot",
     "/System/Volumes/Recovery",
@@ -38,7 +38,14 @@
     "~/.cache",
     "~/Library/Application Support/bilibili/Cache/Cache_Data",
     "~/Library/Containers/com.tencent.yuanbao/Data",
-    "~/.workbuddy/app/CodeCache"
+    "~/.workbuddy/app/CodeCache",
+    "~/Library/Application Support/bilibili/Cache/Cache_Data",
+    "~/Library/Application Support/iflyrec_smart_mice/Cache",
+    "~/Library/Application Support/",
+    "~/Library/Application Support/",
+    "~/.npm/_cacache",
+    "~/.codex-work/.tmp/plugins",
+    "~/.codex/.tmp/plugins"
   ],
   "ignoredDirectoryNames": [
     "node_modules",
@@ -52,7 +59,7 @@
     ".build"
   ],
   "ignoredFolderPaths": [
-    "ignoredFolderPaths 填具体文件夹的完整路径，忽略该文件夹及其子目录",
+    "/ignoredFolderPaths填具体文件夹的完整路径，忽略该文件夹及其子目录",
     "/Library/Preferences",
     "~/Pictures/Photos Library.photoslibrary",
     "/private/tmp/aha-atrpc-ipgUZP",
@@ -65,7 +72,24 @@
     "/cores",
     "/dev",
     "/Volumes",
-    "/System"
+    "/System",
+    "~/Library/Application Support/LarkShell/aha/users/*/profile_explorer/Service Worker/CacheStorage",
+    "~/Library/Application Support/LarkShell/update/update.noindex",
+    "~/Library/Application Support/Doubao/update/unpack.noindex",
+    "~/Library/Application Support/Doubao/*/Service Worker/CacheStorage",
+    "~/Library/Application Support/cxstudy/Code Cache",
+    "~/Library/Application Support/Postman/Partitions/*/Cache",
+    "~/Library/Containers/com.tencent.yuanbao/Data/Library/Global/Logs",
+    "~/Library/Application Support/Cursor/Partitions/*/Cache",
+    "~/Library/Application Support/Cursor/Partitions/*/Code Cache",
+    "~/Library/Application Support/LarkInternational/aha/users/*/*/Service Worker/CacheStorage",
+    "/Users/Shared/Files From c.localized/software/mingw64",
+    "~/.workbuddy/connectors-marketplace-sources/legacy",
+    "~/.workbuddy/plugins/marketplaces",
+    "~/.workbuddy/app/CodeCache",
+    "~/.qclaw/compile-cache",
+    "~/go/pkg/mod",
+    "~/.cursor/extensions"
   ],
   "indexWholeDisk": true,
   "maintenanceIntervalSeconds": 300,
