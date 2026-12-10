@@ -122,6 +122,7 @@
     "*.musicdb",
     "*.dat",
     "*.icns",
+    "*.js.map",
     "*.db-wal",
     "*.db-shm",
     "Cache_Data/",
