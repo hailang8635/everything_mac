@@ -171,7 +171,7 @@ final class SearchModel: ObservableObject {
             let config = try IndexConfiguration.load(at: prepareConfigurationURL())
             priorityFolders = config.priorityURLs()
             try await index.start(defaultRoots: priorityFolders, diskRoots: config.bootDiskRoots(),
-                                  ignoredPaths: config.ignoredPaths, ignoredDirectoryNames: config.ignoredDirectoryNames,
+                                  ignorePatterns: config.ignorePatterns,
                                   maintenanceIntervalSeconds: config.maintenanceIntervalSeconds,
                                   incrementalScanIntervalSeconds: config.incrementalScanIntervalSeconds)
             ready = true

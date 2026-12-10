@@ -85,6 +85,7 @@ public final class FileIndex: @unchecked Sendable {
     private var ignoredPaths: Set<String> = []
     private var ignoredDirectories: Set<String> = []
     private var configurationExclusions = IndexExclusions()
+    private var configurationPatterns: [String]?
     private var priorityPaths: [String] = []
     private var automaticDiskPaths: Set<String> = []
     private let excludedDirectory: String
@@ -125,7 +126,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func start(defaultRoots: [URL] = [], diskRoots: [URL] = [], ignoredPaths: [String] = [],
-                      ignoredDirectoryNames: [String] = [],
+                      ignoredDirectoryNames: [String] = [], ignorePatterns: [String]? = nil,
                       maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds,
                       incrementalScanIntervalSeconds: UInt32 = 0) async throws {
         try await perform { [self] in
@@ -141,9 +142,18 @@ public final class FileIndex: @unchecked Sendable {
             do {
                 store = try IndexStore(url: self.url)
                 try store.database.execute("UPDATE roots SET available = 0")
-                self.configurationExclusions = IndexExclusions(ignoredPaths, directoryNames: ignoredDirectoryNames)
-                try store.prepareExclusions(ignoredPaths, directoryNames: ignoredDirectoryNames)
-                try self.applyIgnoreRules(self.synchronizeConfiguredIgnoreRules(in: store))
+                if let configured = try self.synchronizeConfiguredIgnoreRules(in: store) {
+                    self.setConfigurationPatterns(configured)
+                    try store.prepareIgnorePatterns(configured)
+                } else if let ignorePatterns {
+                    self.setConfigurationPatterns(ignorePatterns)
+                    try store.prepareIgnorePatterns(ignorePatterns)
+                } else {
+                    self.configurationPatterns = nil
+                    self.configurationExclusions = IndexExclusions(ignoredPaths, directoryNames: ignoredDirectoryNames)
+                    try store.prepareExclusions(ignoredPaths, directoryNames: ignoredDirectoryNames)
+                }
+                self.applyIgnoreRules(try store.ignoreRules())
                 self.priorityPaths = defaultRoots.map { (try? canonicalPath($0.path)) ?? $0.path }
                 try self.registerDefaults(defaultRoots, in: store)
                 try self.registerDiskRoots(diskRoots, in: store)
@@ -156,6 +166,7 @@ public final class FileIndex: @unchecked Sendable {
             }
             self.writerLock = lock
             self.store = store
+            self.removeExpiredIndexLogs()
             self.publish(store)
             if !roots.isEmpty {
                 self.withScanProgress(totalScopes: roots.count, in: store) {
@@ -394,11 +405,16 @@ public final class FileIndex: @unchecked Sendable {
         let edit = try folders.isEmpty ? nil : configurationURL.map {
             try IgnoredFolderConfigurationEdit(at: $0, adding: folders)
         }
+        let patterns = editedPatterns(edit, adding: folders)
         let (saved, suspended) = try withConfigurationUpdate(in: store, configurationEdit: edit?.fileEdit) {
             for rule in normalized { try store.saveIgnoreRule(rule) }
             let suspended = try removeIgnoredEntries(normalized, in: roots, store: store)
+            if let edit, let patterns, edit.originalPatterns == configurationPatterns {
+                try store.saveIgnorePatterns(patterns)
+            }
             return (try store.ignoreRules(), suspended)
         }
+        if let patterns { setConfigurationPatterns(patterns) }
         applyIgnoreRules(saved)
         for id in suspended { active[id] = nil }
         publish(store, changed: true)
@@ -411,13 +427,18 @@ public final class FileIndex: @unchecked Sendable {
             let edit = try rule.isDirectory ? self.configurationURL.map {
                 try IgnoredFolderConfigurationEdit(at: $0, removing: rule.path)
             } : nil
+            let patterns = self.editedPatterns(edit, removing: rule.path)
             let saved = try self.withConfigurationUpdate(in: store, configurationEdit: edit?.fileEdit) {
                 try store.removeIgnoreRule(rule.path)
-                if edit != nil {
+                if let edit {
+                    if let patterns, edit.originalPatterns == self.configurationPatterns {
+                        try store.saveIgnorePatterns(patterns)
+                    }
                     for root in affected { try store.invalidateScan(root.id) }
                 }
                 return try store.ignoreRules()
             }
+            if let patterns { self.setConfigurationPatterns(patterns) }
             self.applyIgnoreRules(saved)
             guard !self.isIgnored(rule.path, isDirectory: rule.isDirectory) else {
                 self.publish(store, changed: true)
@@ -443,26 +464,34 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private func synchronizeConfiguredIgnoreRules(in store: IndexStore) throws -> [IndexIgnoreRule] {
+    private func setConfigurationPatterns(_ patterns: [String]) {
+        configurationPatterns = patterns
+        configurationExclusions = IndexExclusions(patterns: patterns)
+    }
+
+    private func editedPatterns(_ edit: IgnoredFolderConfigurationEdit?, adding additions: Set<String> = [],
+                                removing removal: String? = nil) -> [String]? {
+        guard let edit, let configurationPatterns else { return nil }
+        if edit.originalPatterns == configurationPatterns { return edit.patterns }
+        // Keep external pattern edits pending until startup can reconcile the entire index.
+        return IgnoredFolderConfigurationEdit.update(configurationPatterns, adding: additions, removing: removal)
+    }
+
+    private func synchronizeConfiguredIgnoreRules(in store: IndexStore) throws -> [String]? {
+        guard let configurationURL else { return nil }
         let saved = try store.ignoreRules()
-        guard let configurationURL else { return saved }
         let existingFolders = Set(saved.filter(\.isDirectory).map(\.path))
         let migrated = try store.database.prepare("SELECT 1 FROM index_settings WHERE name = 'folderExclusionsInConfig'").step()
         let edit = try IgnoredFolderConfigurationEdit(at: configurationURL, adding: migrated ? [] : existingFolders)
-        let added = edit.paths.subtracting(existingFolders).map { IndexIgnoreRule(path: $0, isDirectory: true) }
-        let removed = saved.filter { $0.isDirectory && !edit.paths.contains($0.path) }
-        if migrated && added.isEmpty && removed.isEmpty { return saved }
+        let paths = IndexExclusions(patterns: edit.patterns).explicitDirectoryPaths
+        let added = paths.subtracting(existingFolders).map { IndexIgnoreRule(path: $0, isDirectory: true) }
+        let removed = saved.filter { $0.isDirectory && !paths.contains($0.path) }
 
         return try withConfigurationUpdate(in: store, configurationEdit: edit.fileEdit) {
-            let roots = try store.roots()
             for rule in removed { try store.removeIgnoreRule(rule.path) }
             for rule in added { try store.saveIgnoreRule(rule) }
-            _ = try removeIgnoredEntries(added, in: roots, store: store)
-            for root in roots where removed.contains(where: { overlaps(root, with: $0) }) {
-                try store.invalidateScan(root.id)
-            }
             try store.database.run("INSERT OR IGNORE INTO index_settings VALUES ('folderExclusionsInConfig', '1')")
-            return try store.ignoreRules()
+            return edit.patterns
         }
     }
 
@@ -661,8 +690,11 @@ public final class FileIndex: @unchecked Sendable {
 
     private func applyIgnoreRules(_ rules: [IndexIgnoreRule]) {
         ignoreRules = rules
-        ignoredPaths = Set(rules.map(\.path))
-        ignoredDirectories = Set(rules.filter(\.isDirectory).map(\.path))
+        // With a configuration file, these directory rows back the restore menu.
+        // Match their ordered patterns in the configuration, including negations.
+        let databaseRules = configurationURL == nil ? rules : rules.filter { !$0.isDirectory }
+        ignoredPaths = Set(databaseRules.map(\.path))
+        ignoredDirectories = Set(databaseRules.filter(\.isDirectory).map(\.path))
     }
 
     private func isIgnored(_ path: String, isDirectory: Bool = true) -> Bool {
@@ -1059,7 +1091,9 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func maintain() {
-        guard let store, let roots = try? orderedRoots(in: store) else { return }
+        guard let store else { return }
+        removeExpiredIndexLogs()
+        guard let roots = try? orderedRoots(in: store) else { return }
         for root in roots where !isIgnored(root.path) && !isCovered(root.path, in: store) {
             guard let connection = active[root.id] else {
                 connect(root, in: store, force: false)
@@ -1073,6 +1107,14 @@ public final class FileIndex: @unchecked Sendable {
             } else if (try? RootLocation(path: root.path))?.inode != connection.location.inode {
                 connect(root, in: store, force: true)
             }
+        }
+    }
+
+    private func removeExpiredIndexLogs() {
+        do {
+            try IndexFileLog.removeExpired(in: logDirectory)
+        } catch {
+            onLogError("无法清理索引日志：\(error.localizedDescription)")
         }
     }
 

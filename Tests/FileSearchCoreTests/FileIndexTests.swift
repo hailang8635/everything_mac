@@ -154,23 +154,23 @@ struct FileIndexTests {
         #expect(defaults.indexWholeDisk)
         #expect(defaults.maintenanceIntervalSeconds == 300)
         #expect(defaults.incrementalScanIntervalSeconds == 60)
-        #expect(defaults.ignoredPaths.contains("/private/tmp/everything-ignore.*"))
+        #expect(defaults.ignorePatterns.contains("/private/tmp/everything-ignore.*"))
         #expect(Set(["/Applications", "/opt/homebrew", "/Library/Developer/CommandLineTools", "~/.m2", "~/.cache"])
-            .isSubset(of: Set(defaults.ignoredPaths)))
-        #expect(Set(["node_modules", "site-packages", ".venv"]).isSubset(of: Set(defaults.ignoredDirectoryNames)))
+            .isSubset(of: Set(defaults.ignorePatterns)))
+        #expect(Set(["node_modules/", "site-packages/", ".venv/"]).isSubset(of: Set(defaults.ignorePatterns)))
         #expect(!defaults.priorityFolders.contains("/Applications"))
         #expect(defaults.priorityFolders.contains("~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/"))
         let weChat = "~/Library/Containers/com.tencent.xinWeChat/Data"
         #expect(defaults.priorityFolders.contains(weChat))
         #expect(!defaults.priorityFolders.contains(weChat + "/Documents"))
-        let excluded = IndexExclusions(defaults.ignoredPaths, directoryNames: defaults.ignoredDirectoryNames)
+        let excluded = IndexExclusions(patterns: defaults.ignorePatterns)
         let weChatPath = IndexConfiguration.normalizedDirectoryPath(weChat)
         #expect(!excluded.excludes(weChatPath))
-        #expect(!defaults.ignoredFolderPaths.map(IndexConfiguration.normalizedDirectoryPath).contains {
+        #expect(!excluded.explicitDirectoryPaths.contains {
             containsPath($0, weChatPath)
         })
         var customized = defaults
-        customized.ignoredPaths = [general.path + "/everything-ignore.*"]
+        customized.ignorePatterns = [general.path + "/everything-ignore.*"]
         customized.maintenanceIntervalSeconds = 45
         try JSONEncoder().encode(customized).write(to: configURL)
         let config = try IndexConfiguration.load(at: configURL)
@@ -178,14 +178,14 @@ struct FileIndexTests {
 
         let progress = CapturedProgress()
         let index = FileIndex(database: fixture.database) { progress.append($0.progress) }
-        try await index.start(defaultRoots: [preferred], diskRoots: [general], ignoredPaths: config.ignoredPaths,
+        try await index.start(defaultRoots: [preferred], diskRoots: [general], ignorePatterns: config.ignorePatterns,
                               maintenanceIntervalSeconds: config.maintenanceIntervalSeconds)
         #expect(progress.records.first(where: { $0.completedScopes == 1 })?.currentPath == (try canonicalPath(preferred.path)))
         #expect(Set(try index.search("disk-").results.map(\.name)) == ["disk-priority.txt", "disk-general.txt"])
         await index.stop()
 
         let changed = FileIndex(database: fixture.database)
-        try await changed.start(defaultRoots: [preferred], diskRoots: [general])
+        try await changed.start(defaultRoots: [preferred], diskRoots: [general], ignorePatterns: [])
         #expect(try changed.search("disk-config-ignored").results.count == 1)
         await changed.stop()
 
@@ -217,7 +217,7 @@ struct FileIndexTests {
         try await index.setPriorityFolders(updated, replacing: original)
         let configuration = try IndexConfiguration.load(at: configURL)
         #expect(configuration.priorityFolders == updated)
-        #expect(configuration.ignoredPaths == [ignored.path])
+        #expect(configuration.ignorePatterns.contains(ignored.path))
         let rawSettings = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
         #expect((rawSettings?["unrelated"] as? [String: Bool])?["keep"] == true)
         #expect(Set(try index.search("", priorityFoldersWhenEmpty: configuration.priorityURLs()).results.map(\.name))
@@ -450,6 +450,46 @@ struct FileIndexTests {
             try paths(in: dailyLog) == [addedPath, textPath]
         }
         #expect(try logs("incremental") == [dailyLog])
+    }
+
+    @Test func testIndexLogRetentionPrunesExpiredLogsAndPreservesOpenOrUnrelatedFiles() async throws {
+        let fixture = try Fixture()
+        let index = FileIndex(database: fixture.database)
+        let directory = index.logDirectory
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let old = Date().addingTimeInterval(-25 * 60 * 60)
+        let uuid = "00000000-0000-4000-8000-000000000001"
+        func seed(_ name: String, modified: Date = Date()) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try Data().write(to: url)
+            try files.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+
+        let expired = try ["files", "content", "incremental"].map { kind in
+            try seed("2000-01-01T10-00-00Z-\(kind)-\(uuid).jsonl", modified: old)
+        } + [seed("2000-01-02-incremental.jsonl", modified: old)]
+        let recent = try seed("2000-01-01-incremental.jsonl")
+        let unrelated = try seed("notes.jsonl", modified: old)
+        let link = directory.appendingPathComponent("2000-01-03-incremental.jsonl")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        let nested = directory.appendingPathComponent("2000-01-04-incremental.jsonl", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        try files.setAttributes([.modificationDate: old], ofItemAtPath: nested.path)
+
+        let before = Set(try files.contentsOfDirectory(atPath: directory.path))
+        var active: IndexFileLog? = IndexFileLog(in: directory, kind: .content, onError: { _ in })
+        active?.begin()
+        let activeName = try #require(Set(try files.contentsOfDirectory(atPath: directory.path)).subtracting(before).first)
+        let activeURL = directory.appendingPathComponent(activeName)
+        try files.setAttributes([.modificationDate: old], ofItemAtPath: activeURL.path)
+
+        try await index.start(maintenanceIntervalSeconds: 1)
+        #expect(expired.allSatisfy { !files.fileExists(atPath: $0.path) })
+        #expect([recent, unrelated, link, nested, activeURL].allSatisfy { files.fileExists(atPath: $0.path) })
+        active = nil
+        try await eventually("关闭的过期日志应在后台维护时清理") { !files.fileExists(atPath: activeURL.path) }
+        await index.stop()
     }
 
     @Test func testIncrementalCheckpointsDoNotPublishUnchangedResultsOrScanProgress() async throws {
@@ -915,24 +955,71 @@ struct FileIndexTests {
         let oldConfig = fixture.base.appendingPathComponent("index-config.json")
         try Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":[]}"#.utf8).write(to: oldConfig)
         let legacy = try IndexConfiguration.load(at: oldConfig)
-        #expect(legacy.ignoredDirectoryNames == ["node_modules", "site-packages", ".venv"])
+        #expect(legacy.ignorePatterns == ["node_modules/", "site-packages/", ".venv/"])
         #expect(legacy.maintenanceIntervalSeconds == 300)
         #expect(legacy.incrementalScanIntervalSeconds == 60)
     }
 
-    @Test func testConfigurationAcceptsBareDirectoryNamesInIgnoredPaths() throws {
+    @Test func testLegacyConfigurationMigratesAllThreeFields() throws {
         let fixture = try Fixture()
         let url = fixture.base.appendingPathComponent("index-config.json")
-        let mixed = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["~/Downloads/cache","node_modules",".venv","/private/tmp/scratch.*"],"ignoredDirectoryNames":["node_modules","DerivedData"]}"#.utf8)
+        let mixed = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["~/Downloads/cache","node_modules",".venv","/private/tmp/scratch.*"],"ignoredDirectoryNames":["node_modules","DerivedData"],"ignoredFolderPaths":["~/Archive [old]* "],"unrelated":7}"#.utf8)
         try mixed.write(to: url)
         let configuration = try IndexConfiguration.load(at: url)
-        #expect(configuration.ignoredPaths == ["~/Downloads/cache", "/private/tmp/scratch.*"])
-        #expect(configuration.ignoredDirectoryNames == ["node_modules", "DerivedData", ".venv"])
-        #expect(try Data(contentsOf: url) == mixed)
+        #expect(configuration.ignorePatterns == [
+            "~/Downloads/cache", "/private/tmp/scratch.*", "node_modules/", "DerivedData/", ".venv/",
+            #"~/Archive \[old]\* /"#,
+        ])
+        let migrated = try Data(contentsOf: url)
+        let object = try #require(JSONSerialization.jsonObject(with: migrated) as? [String: Any])
+        #expect(object["unrelated"] as? Int == 7)
+        #expect(IndexConfiguration.legacyFieldNames.allSatisfy { object[$0] == nil })
+        #expect(try IndexConfiguration.load(at: url).ignorePatterns == configuration.ignorePatterns)
+        #expect(try Data(contentsOf: url) == migrated)
 
         let relative = Data(#"{"indexWholeDisk":false,"priorityFolders":[],"ignoredPaths":["folder/nested"]}"#.utf8)
         try relative.write(to: url)
         #expect(throws: IndexFailure.self) { try IndexConfiguration.load(at: url) }
+    }
+
+    @Test func testOrderedIgnorePatternsReconcileSavedIndex() async throws {
+        let fixture = try Fixture()
+        let scope = try fixture.directory("scope")
+        let cache = try fixture.directory("cache", under: scope)
+        let nested = try fixture.directory("nested", under: cache)
+        try fixture.write("drop-probe.log", in: cache)
+        try fixture.write("keep-probe.log", in: nested)
+        let packages = try fixture.directory("node_modules")
+        try fixture.write("dependency-probe.log", in: packages)
+        let path = try canonicalPath(cache.path)
+        let all = IgnorePattern.literal(path, directory: false) + "/**"
+        let keepDirectory = "!" + IgnorePattern.literal(path, directory: false) + "/**/"
+        let keepFile = "!" + IgnorePattern.literal(path, directory: false) + "/**/keep-probe.log"
+        let configURL = fixture.base.appendingPathComponent("index-config.json")
+        func writeRules(_ patterns: [String]) throws {
+            let config: [String: Any] = ["indexWholeDisk": false, "priorityFolders": [], "ignorePatterns": patterns]
+            try JSONSerialization.data(withJSONObject: config).write(to: configURL, options: .atomic)
+        }
+
+        try writeRules([all, keepDirectory, keepFile])
+        let first = FileIndex(database: fixture.database, configuration: configURL)
+        try await first.start(defaultRoots: [fixture.root])
+        #expect(Set(try first.search("probe.log").results.map(\.name)) == ["keep-probe.log", "dependency-probe.log"])
+        await first.stop()
+
+        try writeRules([all, keepDirectory, keepFile, "node_modules/"])
+        let progress = CapturedProgress()
+        let second = FileIndex(database: fixture.database, configuration: configURL) { progress.append($0.progress) }
+        try await second.start(defaultRoots: [fixture.root])
+        #expect(progress.records.allSatisfy { $0.scannedItems == 0 })
+        #expect(try second.search("probe.log").results.map(\.name) == ["keep-probe.log"])
+        await second.stop()
+
+        try writeRules([keepDirectory, keepFile, all, "node_modules/"])
+        let third = FileIndex(database: fixture.database, configuration: configURL)
+        try await third.start(defaultRoots: [fixture.root])
+        #expect(try third.search("probe.log").results.isEmpty)
+        await third.stop()
     }
 
     @Test func testUnreadableDirectoryHidesCachedDescendantsAndCanRecover() async throws {
@@ -1115,8 +1202,10 @@ struct FileIndexTests {
         let rule = IndexIgnoreRule(path: try canonicalPath(folder.path), isDirectory: true)
         try await index.ignore([rule])
         try await index.ignore([rule])
-        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
-        #expect(try IndexConfiguration.load(at: config).ignoredPaths == ["~/Downloads/cache"])
+        let savedPattern = IgnorePattern.literal(rule.path, directory: true)
+        let configured = try IndexConfiguration.load(at: config).ignorePatterns
+        #expect(configured.filter { $0 == savedPattern }.count == 1)
+        #expect(configured.contains("~/Downloads/cache"))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any]
         #expect((object?["other"] as? [String: Bool])?["value"] == true)
         #expect(try index.search("config-probe").results.map(\.folder) == [try canonicalPath(sibling.path)])
@@ -1124,7 +1213,7 @@ struct FileIndexTests {
         #expect(files.fileExists(atPath: folder.appendingPathComponent("config-probe.txt").path))
 
         try await index.removeIgnore(rule)
-        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths.isEmpty)
+        #expect(try !IndexConfiguration.load(at: config).ignorePatterns.contains(savedPattern))
         #expect(try index.search("config-probe").results.count == 2)
         try Data("invalid JSON".utf8).write(to: config)
         await #expect(throws: IndexFailure.self) { try await index.ignore([rule]) }
@@ -1157,7 +1246,7 @@ struct FileIndexTests {
             try await scanning.value
 
             #expect(probe.appliedDuringScan)
-            #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
+            #expect(try IndexConfiguration.load(at: config).ignorePatterns.contains(IgnorePattern.literal(rule.path, directory: true)))
             #expect(try index.search("ignore-during-scan").results.isEmpty)
             #expect(try index.indexInventory().fileCount == (ignoreRoot ? 0 : 1))
             if ignoreRoot {
@@ -1183,7 +1272,7 @@ struct FileIndexTests {
 
         let migrated = FileIndex(database: fixture.database, configuration: config)
         try await migrated.start()
-        #expect(try IndexConfiguration.load(at: config).ignoredFolderPaths == [rule.path])
+        #expect(try IndexConfiguration.load(at: config).ignorePatterns.contains(IgnorePattern.literal(rule.path, directory: true)))
         #expect(try migrated.search("legacy-config-probe").results.isEmpty)
         await migrated.stop()
 
@@ -1191,7 +1280,7 @@ struct FileIndexTests {
         let restarted = FileIndex(database: fixture.database, configuration: config)
         try await restarted.start()
         #expect(try restarted.search("legacy-config-probe").results.count == 1)
-        #expect(try Data(contentsOf: config) == original)
+        #expect(try IndexConfiguration.load(at: config).ignorePatterns == ["node_modules/", "site-packages/", ".venv/"])
     }
 
     @Test func testIgnoredRootRecoversButRetainsChildRule() async throws {

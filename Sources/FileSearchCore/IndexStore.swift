@@ -261,8 +261,46 @@ final class IndexStore {
         return paths
     }
 
+    func prepareIgnorePatterns(_ patterns: [String]) throws {
+        let selection = try database.prepare("SELECT value FROM index_settings WHERE name = 'ignorePatterns'")
+        let previous = try selection.step()
+            ? JSONDecoder().decode([String].self, from: Data(selection.text(0).utf8))
+            : nil
+        if previous == patterns { return }
+        try database.transaction {
+            if let previous, patterns.starts(with: previous) {
+                let added = patterns.dropFirst(previous.count)
+                let names = added.compactMap { IgnorePattern($0)?.literalDirectoryName }
+                if names.count == added.count {
+                    try pruneDirectories(named: Set(names))
+                } else {
+                    try invalidateExclusionScans()
+                }
+            } else {
+                try invalidateExclusionScans()
+            }
+            try saveIgnorePatterns(patterns)
+        }
+    }
+
+    func saveIgnorePatterns(_ patterns: [String]) throws {
+        try database.run("INSERT OR REPLACE INTO index_settings VALUES ('ignorePatterns', ?)",
+                         [.text(try encodedIgnorePatterns(patterns))])
+        try database.run("DELETE FROM index_settings WHERE name IN ('ignoredPaths', 'ignoredDirectoryNames')")
+    }
+
+    private func encodedIgnorePatterns(_ patterns: [String]) throws -> String {
+        String(decoding: try JSONEncoder().encode(patterns), as: UTF8.self)
+    }
+
+    private func invalidateExclusionScans() throws {
+        try database.run("UPDATE roots SET event = NULL")
+        try database.run("DELETE FROM pending_directories")
+        try database.run("DELETE FROM directory_scans")
+    }
+
     func prepareExclusions(_ patterns: [String], directoryNames: [String] = []) throws {
-        let selection = try database.prepare("SELECT name, value FROM index_settings WHERE name IN ('ignoredPaths', 'ignoredDirectoryNames')")
+        let selection = try database.prepare("SELECT name, value FROM index_settings WHERE name IN ('ignoredPaths', 'ignoredDirectoryNames', 'ignorePatterns')")
         var previous: [String: String] = [:]
         while try selection.step() { previous[selection.text(0)] = selection.text(1) }
         let paths = String(decoding: try JSONEncoder().encode(Array(Set(patterns)).sorted()), as: UTF8.self)
@@ -276,10 +314,9 @@ final class IndexStore {
             if samePaths && previousNames.isSubset(of: currentNames) {
                 try pruneDirectories(named: currentNames.subtracting(previousNames))
             } else {
-                try database.run("UPDATE roots SET event = NULL")
-                try database.run("DELETE FROM pending_directories")
-                try database.run("DELETE FROM directory_scans")
+                try invalidateExclusionScans()
             }
+            try database.run("DELETE FROM index_settings WHERE name = 'ignorePatterns'")
             try database.run("INSERT OR REPLACE INTO index_settings VALUES ('ignoredPaths', ?), ('ignoredDirectoryNames', ?)",
                              [.text(paths), .text(names)])
         }

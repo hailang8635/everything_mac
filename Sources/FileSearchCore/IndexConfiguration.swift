@@ -4,19 +4,21 @@ import Foundation
 public struct IndexConfiguration: Codable, Sendable {
     public var indexWholeDisk: Bool
     public var priorityFolders: [String]
-    public var ignoredPaths: [String]
-    public var ignoredDirectoryNames: [String]
+    public var ignorePatterns: [String]
     public var maintenanceIntervalSeconds: UInt32
     public var incrementalScanIntervalSeconds: UInt32
-    public private(set) var ignoredFolderPaths: [String] = []
 
     public static let defaultMaintenanceIntervalSeconds: UInt32 = 300
     public static let defaultIncrementalScanIntervalSeconds: UInt32 = 60
     private static let defaultIgnoredDirectoryNames = ["node_modules", "site-packages", ".venv"]
 
     private enum CodingKeys: String, CodingKey {
-        case indexWholeDisk, priorityFolders, ignoredPaths, ignoredDirectoryNames, ignoredFolderPaths
+        case indexWholeDisk, priorityFolders, ignorePatterns
         case maintenanceIntervalSeconds, incrementalScanIntervalSeconds
+    }
+
+    private enum LegacyKeys: String, CodingKey, CaseIterable {
+        case ignoredPaths, ignoredDirectoryNames, ignoredFolderPaths
     }
 
     public init(from decoder: Decoder) throws {
@@ -30,29 +32,56 @@ public struct IndexConfiguration: Codable, Sendable {
         incrementalScanIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .incrementalScanIntervalSeconds)
             ?? Self.defaultIncrementalScanIntervalSeconds
 
+        if let configured = try fields.decodeIfPresent([String].self, forKey: .ignorePatterns) {
+            ignorePatterns = configured
+        } else {
+            ignorePatterns = try Self.legacyPatterns(from: decoder)
+        }
+    }
+
+    private static func legacyPatterns(from decoder: Decoder) throws -> [String] {
+        let fields = try decoder.container(keyedBy: LegacyKeys.self)
         var directories = try fields.decodeIfPresent([String].self, forKey: .ignoredDirectoryNames)
-            ?? Self.defaultIgnoredDirectoryNames
-        for name in directories where !Self.isDirectoryName(name) {
+            ?? defaultIgnoredDirectoryNames
+        for name in directories where !isDirectoryName(name) {
             throw IndexFailure("ignoredDirectoryNames 只接受单个目录名：\(name)")
         }
-        var knownNames = Set(directories)
         var paths: [String] = []
-        for rule in try fields.decode([String].self, forKey: .ignoredPaths) {
-            if Self.isAbsolutePath(rule) {
+        for rule in try fields.decodeIfPresent([String].self, forKey: .ignoredPaths) ?? [] {
+            if isAbsolutePath(rule) {
                 paths.append(rule)
-            } else if Self.isDirectoryName(rule) {
-                if knownNames.insert(rule).inserted { directories.append(rule) }
+            } else if isDirectoryName(rule) {
+                directories.append(rule)
             } else {
                 throw IndexFailure("ignoredPaths 需要以 / 或 ~/ 开头的路径，或单个目录名：\(rule)")
             }
         }
-        ignoredPaths = paths
-        ignoredDirectoryNames = directories
-        ignoredFolderPaths = try fields.decodeIfPresent([String].self, forKey: .ignoredFolderPaths) ?? []
-        for path in ignoredFolderPaths where !Self.isAbsolutePath(path) {
+        let folders = try fields.decodeIfPresent([String].self, forKey: .ignoredFolderPaths) ?? []
+        for path in folders where !isAbsolutePath(path) {
             throw IndexFailure("ignoredFolderPaths 的路径必须以 / 或 ~/ 开头：\(path)")
         }
+        return convertLegacyPatterns(paths: paths, names: directories, folders: folders)
     }
+
+    static func convertLegacyPatterns(paths: [String], names: [String], folders: [String] = []) -> [String] {
+        // Old path rules used single-component globbing and matched either kind of entry.
+        let globPaths = paths.map { path in
+            if !path.contains(where: { "*?[".contains($0) }) {
+                var literalPath = path
+                while literalPath.count > 1 && literalPath.hasSuffix("/") { literalPath.removeLast() }
+                return IgnorePattern.literal(literalPath, directory: false)
+            }
+            var pattern = path.replacingOccurrences(of: #"(?<!\\)\*{2,}"#, with: "*", options: .regularExpression)
+            while pattern.count > 1 && pattern.hasSuffix("/") { pattern.removeLast() }
+            return pattern.hasSuffix(" ") ? String(pattern.dropLast()) + #"\ "# : pattern
+        }
+        var seen: Set<String> = []
+        return (globPaths + names.map { IgnorePattern.literal($0, directory: true) }
+                + folders.map { IgnorePattern.literal($0, directory: true) })
+            .filter { seen.insert($0).inserted }
+    }
+
+    static var legacyFieldNames: [String] { LegacyKeys.allCases.map(\.rawValue) }
 
     private static func isAbsolutePath(_ path: String) -> Bool {
         path.hasPrefix("/") || path.hasPrefix("~/")
@@ -84,7 +113,11 @@ public struct IndexConfiguration: Codable, Sendable {
             try template.write(to: url, options: [.atomic])
             return configuration
         }
-        return try decode(data, from: url)
+        let config = try decode(data, from: url)
+        let migration = try IndexConfigurationEdit(at: url, original: data, replacing: "ignorePatterns",
+                                                    with: config.ignorePatterns, migratingIgnorePatterns: true)
+        _ = try migration.write()
+        return config
     }
 
     private static func defaultTemplate() throws -> Data {
@@ -137,23 +170,31 @@ public struct IndexConfiguration: Codable, Sendable {
 }
 
 struct IgnoredFolderConfigurationEdit {
-    let paths: Set<String>
+    let originalPatterns: [String]
+    let patterns: [String]
     let fileEdit: IndexConfigurationEdit
 
     init(at url: URL, adding additions: Set<String> = [], removing removal: String? = nil) throws {
         let contents = try Data(contentsOf: url)
         let config = try IndexConfiguration.decode(contents, from: url)
-        var folderPaths = config.ignoredFolderPaths
+        originalPatterns = config.ignorePatterns
+        patterns = Self.update(originalPatterns, adding: additions, removing: removal)
+        fileEdit = try IndexConfigurationEdit(at: url, original: contents, replacing: "ignorePatterns",
+                                              with: patterns, migratingIgnorePatterns: true)
+    }
+
+    static func update(_ patterns: [String], adding additions: Set<String>, removing removal: String?) -> [String] {
+        guard !additions.isEmpty || removal != nil else { return patterns }
+        let exclusions = IndexExclusions(patterns: patterns)
+        let existing = exclusions.explicitDirectoryPaths
+        var updated = patterns
         if let removal {
-            folderPaths.removeAll { IndexConfiguration.normalizedDirectoryPath($0) == removal }
+            updated.removeAll { IgnorePattern($0)?.literalDirectoryPath == removal }
         }
-        var resolved = Set(folderPaths.map(IndexConfiguration.normalizedDirectoryPath))
-        for path in additions.sorted() where resolved.insert(path).inserted {
-            folderPaths.append(path)
+        for path in additions.sorted() where !existing.contains(path) {
+            updated.append(IgnorePattern.literal(path, directory: true))
         }
-        paths = resolved
-        fileEdit = try IndexConfigurationEdit(at: url, original: contents, replacing: "ignoredFolderPaths",
-                                              with: folderPaths == config.ignoredFolderPaths ? nil : folderPaths)
+        return updated
     }
 }
 
@@ -162,7 +203,8 @@ struct IndexConfigurationEdit {
     private let original: Data
     private let updated: Data
 
-    init(at url: URL, original: Data, replacing field: String, with values: [String]?) throws {
+    init(at url: URL, original: Data, replacing field: String, with values: [String]?,
+         migratingIgnorePatterns: Bool = false) throws {
         self.url = url
         self.original = original
         guard let values else {
@@ -172,6 +214,12 @@ struct IndexConfigurationEdit {
         guard var object = try JSONSerialization.jsonObject(with: original) as? [String: Any] else {
             throw IndexFailure("无法更新 \(url.lastPathComponent)。")
         }
+        let legacyFields = migratingIgnorePatterns ? IndexConfiguration.legacyFieldNames : []
+        guard object[field] as? [String] != values || legacyFields.contains(where: { object[$0] != nil }) else {
+            updated = original
+            return
+        }
+        for key in legacyFields { object.removeValue(forKey: key) }
         object[field] = values
         var data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         data.append(0x0A)
@@ -191,57 +239,5 @@ struct IndexConfigurationEdit {
         if try Data(contentsOf: url) == updated {
             try original.write(to: url, options: .atomic)
         }
-    }
-}
-
-struct IndexExclusions {
-    let paths: Set<String>
-    let globs: [(prefix: String, pattern: String)]
-    let directoryNames: Set<String>
-
-    init(_ rawPaths: [String] = [], directoryNames: [String] = []) {
-        var exact: Set<String> = []
-        var patterns: [String] = []
-        for raw in rawPaths {
-            let expanded = (raw as NSString).expandingTildeInPath
-            if expanded.contains("*") || expanded.contains("?") || expanded.contains("[") {
-                let path = (expanded as NSString).standardizingPath
-                let prefix = path.prefix { $0 != "*" && $0 != "?" && $0 != "[" }
-                let parent = (String(prefix) as NSString).deletingLastPathComponent
-                if let resolved = try? canonicalPath(parent), parent != resolved, containsPath(parent, path) {
-                    patterns.append(resolved + String(path.dropFirst(parent.count)))
-                } else {
-                    patterns.append(path)
-                }
-            } else {
-                let path = (expanded as NSString).standardizingPath
-                exact.insert(path)
-                if let resolved = try? canonicalPath(path) { exact.insert(resolved) }
-            }
-        }
-        paths = exact
-        self.directoryNames = Set(directoryNames)
-        globs = Set(patterns).sorted().map { pattern in
-            (String(pattern.prefix { $0 != "*" && $0 != "?" && $0 != "[" }), pattern)
-        }
-    }
-
-    func matches(_ path: String, directoryName: String? = nil) -> Bool {
-        if let directoryName, directoryNames.contains(directoryName) { return true }
-        return paths.contains(path) || globs.contains { path.hasPrefix($0.prefix) && fnmatch($0.pattern, path, FNM_PATHNAME) == 0 }
-    }
-
-    func excludes(_ path: String, isDirectory: Bool = true) -> Bool {
-        if paths.isEmpty && globs.isEmpty && directoryNames.isEmpty { return false }
-        var current = path
-        var directory = isDirectory
-        while !current.isEmpty {
-            let name = directory && !directoryNames.isEmpty ? (current as NSString).lastPathComponent : nil
-            if matches(current, directoryName: name) { return true }
-            if current == "/" { break }
-            current = (current as NSString).deletingLastPathComponent
-            directory = true
-        }
-        return false
     }
 }

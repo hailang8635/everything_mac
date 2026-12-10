@@ -2,6 +2,11 @@ import Darwin
 import Foundation
 
 final class IndexFileLog {
+    private static let retention: TimeInterval = 24 * 60 * 60
+    private static let filenamePattern = #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}"#
+        + #"(?:-incremental|T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-(?:files|content|incremental)-"#
+        + #"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\.jsonl\z"#
+
     enum Kind: String {
         case files, content, incremental
     }
@@ -34,6 +39,47 @@ final class IndexFileLog {
 
     deinit { try? handle?.close() }
 
+    static func removeExpired(in directory: URL, now: Date = Date()) throws {
+        let folder = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard folder >= 0 else {
+            let code = errno
+            if code == ENOENT { return }
+            throw ScanFailure(path: directory.path, code: code)
+        }
+        defer { close(folder) }
+
+        let cutoff = now.timeIntervalSince1970 - retention
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            where name.range(of: filenamePattern, options: .regularExpression) != nil {
+            try removeExpiredFile(name, in: directory, descriptor: folder, before: cutoff)
+        }
+    }
+
+    private static func removeExpiredFile(_ name: String, in directory: URL,
+                                          descriptor folder: Int32, before cutoff: TimeInterval) throws {
+        let path = directory.appendingPathComponent(name).path
+        let file = openat(folder, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard file >= 0 else {
+            let code = errno
+            if code == ENOENT || code == ELOOP { return }
+            throw ScanFailure(path: path, code: code)
+        }
+        defer { close(file) }
+
+        // A long-running content job may still be writing to a log with an old modification time.
+        guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            if code == EWOULDBLOCK { return }
+            throw ScanFailure(path: path, code: code)
+        }
+        var info = stat()
+        guard fstat(file, &info) == 0 else { throw ScanFailure(path: path, code: errno) }
+        let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        guard info.st_mode & S_IFMT == S_IFREG, modified < cutoff else { return }
+
+        guard unlinkat(folder, name, 0) == 0 || errno == ENOENT else { throw ScanFailure(path: path, code: errno) }
+    }
+
     func begin() {
         guard handle == nil, !failed else { return }
         do {
@@ -45,6 +91,7 @@ final class IndexFileLog {
             var info = stat()
             guard fstat(descriptor, &info) == 0 else { throw ScanFailure(path: url.path, code: errno) }
             guard info.st_mode & S_IFMT == S_IFREG else { throw ScanFailure(path: url.path, code: EINVAL) }
+            guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else { throw ScanFailure(path: url.path, code: errno) }
         } catch {
             report(error)
         }
