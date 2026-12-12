@@ -88,6 +88,7 @@ public final class FileIndex: @unchecked Sendable {
     private var configurationPatterns: [String]?
     private var priorityPaths: [String] = []
     private var automaticDiskPaths: Set<String> = []
+    private var includeAutomaticDiskRoots = true
     private let excludedDirectory: String
     private let homeLibraryPath: String
     private let configurationURL: URL?
@@ -128,7 +129,8 @@ public final class FileIndex: @unchecked Sendable {
     public func start(defaultRoots: [URL] = [], diskRoots: [URL] = [], ignoredPaths: [String] = [],
                       ignoredDirectoryNames: [String] = [], ignorePatterns: [String]? = nil,
                       maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds,
-                      incrementalScanIntervalSeconds: UInt32 = 0) async throws {
+                      incrementalScanIntervalSeconds: UInt32 = 0,
+                      includeAutomaticDiskRoots: Bool = true) async throws {
         try await perform { [self] in
             guard self.store == nil else { return }
             try IndexConfiguration.validateMaintenanceInterval(maintenanceIntervalSeconds)
@@ -156,7 +158,8 @@ public final class FileIndex: @unchecked Sendable {
                 self.applyIgnoreRules(try store.ignoreRules())
                 self.priorityPaths = defaultRoots.map { (try? canonicalPath($0.path)) ?? $0.path }
                 try self.registerDefaults(defaultRoots, in: store)
-                try self.registerDiskRoots(diskRoots, in: store)
+                self.includeAutomaticDiskRoots = includeAutomaticDiskRoots
+                if includeAutomaticDiskRoots { try self.registerDiskRoots(diskRoots, in: store) }
                 self.automaticDiskPaths = try store.diskRoots()
                 try store.prepareHomeLibraryVisibility(at: self.homeLibraryPath)
                 roots = try self.orderedRoots(in: store)
@@ -234,11 +237,11 @@ public final class FileIndex: @unchecked Sendable {
                 throw IndexFailure("应用索引所在的目录无需加入搜索范围。")
             }
             let roots = try store.roots()
-            if roots.contains(where: { $0.path == path }) { return }
-            guard !roots.contains(where: { containsPath($0.path, path) }) else {
+            if roots.contains(where: { $0.path == path }), self.rootIsInScope(path) { return }
+            guard !roots.contains(where: { self.rootIsInScope($0.path) && containsPath($0.path, path) }) else {
                 throw IndexFailure("所选目录已包含在现有索引范围内。")
             }
-            let id = try store.createRoot(path)
+            let id = try self.manualRoot(path, in: roots, store: store)
             if let root = try store.roots().first(where: { $0.id == id }) {
                 self.withScanProgress(totalScopes: 1, in: store) {
                     self.connect(root, in: store, force: true)
@@ -270,10 +273,16 @@ public final class FileIndex: @unchecked Sendable {
             let roots = try self.withConfigurationUpdate(in: store, configurationEdit: edit) {
                 for path in additions { _ = try store.insertRoot(path) }
                 let byPath = Dictionary(uniqueKeysWithValues: try store.roots().map { ($0.path, $0) })
+                if !self.includeAutomaticDiskRoots {
+                    for path in self.priorityPaths where self.automaticDiskPaths.contains(path) && !paths.contains(path) {
+                        if let root = byPath[path] { try store.suspendRoot(root.id) }
+                    }
+                }
                 return added.compactMap { byPath[$0] }
             }
 
             self.priorityPaths = paths
+            self.active = self.active.filter { self.rootIsInScope($0.value.location.path) }
             self.publish(store, changed: true)
             let toScan = roots.filter {
                 self.active[$0.id] == nil && !self.isIgnored($0.path) && !self.isCovered($0.path, in: store)
@@ -299,7 +308,7 @@ public final class FileIndex: @unchecked Sendable {
             self.active[id] = nil
             self.publish(store, changed: true)
             // Removing a broader default can make a previously covered scope independent.
-            for root in try store.roots()
+            for root in try self.orderedRoots(in: store)
                 where self.active[root.id] == nil && !self.isIgnored(root.path) && !self.isCovered(root.path, in: store) {
                 self.connect(root, in: store, force: false)
             }
@@ -344,7 +353,7 @@ public final class FileIndex: @unchecked Sendable {
                 }
 
                 let roots = try store.roots()
-                let id = try roots.first(where: { $0.path == path })?.id ?? store.createRoot(path)
+                let id = try self.manualRoot(path, in: roots, store: store)
                 if let root = try store.roots().first(where: { $0.id == id }) {
                     self.connect(root, in: store, force: true)
                 }
@@ -530,13 +539,17 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func search(_ text: String, showHidden: Bool = false, searchContents: Bool = false,
-                       priorityFoldersWhenEmpty: [URL]? = nil,
+                       priorityFoldersWhenEmpty: [URL]? = nil, filter: SearchFilter = SearchFilter(),
                        ordering: SearchOrdering = .recentFirst,
                        after: SearchCursor? = nil, limit: Int = 200,
                        cancellation: SearchCancellation = SearchCancellation()) throws -> SearchPage {
         try SearchReader.search(url: url, text: text, showHidden: showHidden, searchContents: searchContents,
-                                priorityFoldersWhenEmpty: priorityFoldersWhenEmpty, ordering: ordering,
+                                priorityFoldersWhenEmpty: priorityFoldersWhenEmpty, filter: filter, ordering: ordering,
                                 after: after, limit: limit, cancellation: cancellation)
+    }
+
+    public func diagnosePath(_ target: URL) throws -> PathDiagnosis {
+        try PathDiagnosis.read(target, from: url, excludedDirectory: excludedDirectory)
     }
 
     public func indexedFolders(showHidden: Bool = false, cancellation: SearchCancellation = SearchCancellation()) throws -> [IndexedFolder] {
@@ -758,8 +771,21 @@ public final class FileIndex: @unchecked Sendable {
         try registerDefaults(included, in: store, disk: true)
     }
 
+    private func rootIsInScope(_ path: String) -> Bool {
+        includeAutomaticDiskRoots || !automaticDiskPaths.contains(path) || priorityPaths.contains(path)
+    }
+
+    private func manualRoot(_ path: String, in roots: [IndexedRoot], store: IndexStore) throws -> Int64 {
+        guard let existing = roots.first(where: { $0.path == path }) else { return try store.createRoot(path) }
+        if !rootIsInScope(path) {
+            try store.database.run("DELETE FROM disk_roots WHERE path = ?", [.text(path)])
+            automaticDiskPaths.remove(path)
+        }
+        return existing.id
+    }
+
     private func orderedRoots(in store: IndexStore) throws -> [IndexedRoot] {
-        try store.roots().sorted { left, right in
+        try store.roots().filter { rootIsInScope($0.path) }.sorted { left, right in
             let first = priorityPaths.firstIndex(of: left.path) ?? priorityPaths.count
             let second = priorityPaths.firstIndex(of: right.path) ?? priorityPaths.count
             return first == second ? left.path < right.path : first < second
@@ -802,7 +828,7 @@ public final class FileIndex: @unchecked Sendable {
 
     @discardableResult
     private func connect(_ root: IndexedRoot, in store: IndexStore, force: Bool, cachedOnly: Bool = false) -> Bool {
-        guard !isIgnored(root.path) else { return false }
+        guard rootIsInScope(root.path), !isIgnored(root.path) else { return false }
         do {
             let saved = try store.savedScan(root.id)
             if cachedOnly && saved?.completedAt == nil && (saved != nil || root.event == nil) { return false }
@@ -1122,7 +1148,7 @@ public final class FileIndex: @unchecked Sendable {
         guard let roots = try? store.roots() else { return }
         if changed { revision &+= 1 }
         onUpdate(IndexUpdate(
-            roots: roots.map {
+            roots: roots.filter { rootIsInScope($0.path) }.map {
                 let ignored = isIgnored($0.path)
                 return RootStatus(id: $0.id, path: $0.path, available: !ignored && ($0.available || isCovered($0.path, in: store)),
                                   warning: ignored ? "此目录已被忽略。" : $0.warning)

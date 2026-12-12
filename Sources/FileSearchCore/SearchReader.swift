@@ -9,7 +9,7 @@ enum SearchReader {
         """
 
     static func search(url: URL, text: String, showHidden: Bool, searchContents: Bool, priorityFoldersWhenEmpty: [URL]?,
-                       ordering: SearchOrdering, after: SearchCursor?,
+                       filter: SearchFilter, ordering: SearchOrdering, after: SearchCursor?,
                        limit: Int, cancellation: SearchCancellation) throws -> SearchPage {
         let database = try SQLiteConnection(url: url, readOnly: true)
         return try database.withCancellation(cancellation) {
@@ -27,7 +27,9 @@ enum SearchReader {
             ]
             if !showHidden { conditions.append("e.hidden = 0") }
             var bindings: [SQLiteValue] = []
-            if let folders = priorityFoldersWhenEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let emptySearch = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let defaultFolders = emptySearch && filter.extensions.isEmpty ? priorityFoldersWhenEmpty : nil
+            if let folders = filter.folders ?? defaultFolders {
                 let directoryIDs = try folders.compactMap { folder in
                     try directoryID((try? canonicalPath(folder.path)) ?? folder.path, database: database)
                 }
@@ -43,7 +45,8 @@ enum SearchReader {
                     )
                     """)
                 bindings.append(contentsOf: roots.map(SQLiteValue.integer))
-                conditions.append("e.kind = 1 AND e.parent_id IN (SELECT id FROM priority_directories)")
+                conditions.append("e.parent_id IN (SELECT id FROM priority_directories)")
+                if emptySearch { conditions.append("e.kind = 1") }
             }
             var pathBindings: [SQLiteValue] = []
             var searchesPathFragments = false
@@ -80,10 +83,17 @@ enum SearchReader {
                 conditions.append("instr(\(matchColumn), ?) > 0")
                 bindings.append(.text(term))
             }
-            if !query.extensions.isEmpty {
-                let placeholders = Array(repeating: "?", count: query.extensions.count).joined(separator: ", ")
+            let filterExtensions = Set(filter.extensions.map(foldSearchText))
+            let queryExtensions = Set(query.extensions)
+            let extensions = filterExtensions.isEmpty || queryExtensions.isEmpty
+                ? filterExtensions.union(queryExtensions) : filterExtensions.intersection(queryExtensions)
+            if extensions.isEmpty && !filterExtensions.isEmpty && !queryExtensions.isEmpty {
+                return SearchPage(results: [], next: nil)
+            }
+            if !extensions.isEmpty {
+                let placeholders = Array(repeating: "?", count: extensions.count).joined(separator: ", ")
                 conditions.append("e.extension IN (\(placeholders)) AND e.kind != 2")
-                bindings.append(contentsOf: query.extensions.map(SQLiteValue.text))
+                bindings.append(contentsOf: extensions.sorted().map(SQLiteValue.text))
             }
             let numericSort: (column: String, resultIndex: Int32)?
             switch ordering.field {
@@ -156,24 +166,34 @@ enum SearchReader {
     }
 
     static func directoryID(_ path: String, database: SQLiteConnection) throws -> Int64? {
+        try indexedEntry(at: path, directoryOnly: true, database: database)?.id
+    }
+
+    static func indexedEntry(at path: String, directoryOnly: Bool = false,
+                             database: SQLiteConnection) throws -> (id: Int64, hidden: Bool)? {
         let roots = try database.prepare("""
-            SELECT e.id, r.path FROM entries e JOIN roots r ON r.id = e.root_id
-            WHERE e.parent_id IS NULL AND r.available = 1 ORDER BY length(r.path) DESC
+            SELECT e.id, r.path, e.hidden FROM entries e JOIN roots r ON r.id = e.root_id
+            WHERE e.parent_id IS NULL AND e.blocked = 0 AND r.available = 1 ORDER BY length(r.path) DESC
             """)
         let children = try database.prepare("""
-            SELECT id FROM entries WHERE parent_id = ? AND name = ? AND kind = 2 AND blocked = 0
+            SELECT id, hidden, kind FROM entries WHERE parent_id = ? AND name = ? AND blocked = 0
             """)
         rootLoop: while try roots.step() {
             let root = roots.text(1)
             guard containsPath(root, path) else { continue }
-            var directory = roots.integer(0)
+            var id = roots.integer(0)
+            var hidden = roots.integer(2) != 0
             let components = path.utf8.dropFirst(root.utf8.count).split(separator: UInt8(ascii: "/"))
-            for component in components {
-                try children.bind([.integer(directory), .text(String(decoding: component, as: UTF8.self))])
+            for (offset, component) in components.enumerated() {
+                try children.bind([.integer(id), .text(String(decoding: component, as: UTF8.self))])
                 guard try children.step() else { continue rootLoop }
-                directory = children.integer(0)
+                if directoryOnly || offset < components.count - 1 {
+                    guard children.integer(2) == Int64(FileKind.directory.rawValue) else { continue rootLoop }
+                }
+                id = children.integer(0)
+                hidden = children.integer(1) != 0
             }
-            return directory
+            return (id, hidden)
         }
         return nil
     }

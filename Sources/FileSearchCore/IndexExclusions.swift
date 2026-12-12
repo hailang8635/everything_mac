@@ -19,24 +19,33 @@ struct IndexExclusions {
     }
 
     func matches(_ path: String, directoryName: String? = nil) -> Bool {
-        guard !rules.isEmpty else { return false }
+        matchingRule(path, directoryName: directoryName)?.excludes == true
+    }
+
+    private func matchingRule(_ path: String, directoryName: String?) -> IgnorePattern? {
+        guard !rules.isEmpty else { return nil }
         let name = directoryName ?? (path as NSString).lastPathComponent
-        return rules.reversed().first { $0.matches(path, name: name, isDirectory: directoryName != nil) }?.excludes == true
+        return rules.reversed().first { $0.matches(path, name: name, isDirectory: directoryName != nil) }
     }
 
     func excludes(_ path: String, isDirectory: Bool = true) -> Bool {
-        guard !rules.isEmpty else { return false }
+        exclusionRule(for: path, isDirectory: isDirectory) != nil
+    }
+
+    func exclusionRule(for path: String, isDirectory: Bool) -> String? {
+        guard !rules.isEmpty else { return nil }
         var current = path
         var directory = isDirectory
         while !current.isEmpty {
             let name = directory ? (current as NSString).lastPathComponent : nil
-            if matches(current, directoryName: name) { return true }
+            if let rule = matchingRule(current, directoryName: name), rule.excludes { return rule.source }
             if current == "/" { break }
             current = (current as NSString).deletingLastPathComponent
             directory = true
         }
-        return false
+        return nil
     }
+
 }
 
 struct IgnorePattern {
@@ -128,6 +137,7 @@ struct IgnorePattern {
         }
     }
 
+    let source: String
     let excludes: Bool
     private let directoryOnly: Bool
     private let basename: Component?
@@ -146,6 +156,7 @@ struct IgnorePattern {
         if !positive { pattern.removeFirst() }
         guard !pattern.isEmpty else { return nil }
 
+        source = raw
         excludes = positive
         let rootOnly = pattern.allSatisfy { $0 == "/" }
         directoryOnly = pattern.hasSuffix("/")

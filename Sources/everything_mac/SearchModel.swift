@@ -5,6 +5,29 @@ import SwiftUI
 
 @MainActor
 final class SearchModel: ObservableObject {
+    enum Scope: String, CaseIterable {
+        case automatic = "自动"
+        case all = "全部索引"
+        case priority = "优先目录"
+    }
+
+    enum FileType: String, CaseIterable {
+        case all = "全部类型"
+        case pdf = "PDF"
+        case images = "图片"
+        case documents = "文档"
+
+        var extensions: [String] {
+            switch self {
+            case .all: []
+            case .pdf: ["pdf"]
+            case .images: ["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "svg", "tiff", "tif", "bmp", "avif", "dng", "ico"]
+            case .documents: ["pdf", "doc", "docx", "wps", "rtf", "txt", "md", "pages", "odt", "xlsx", "xls", "et",
+                              "csv", "numbers", "ods", "ppt", "pptx", "dps", "key", "odp"]
+            }
+        }
+    }
+
     let appName = "everything_mac"
 
     @Published var query = "" {
@@ -12,10 +35,17 @@ final class SearchModel: ObservableObject {
             if oldValue != query { refresh(newQuery: true) }
         }
     }
+    @Published var searchScope: Scope = .automatic {
+        didSet { if oldValue != searchScope { refresh(newQuery: true) } }
+    }
+    @Published var fileType: FileType = .all {
+        didSet { if oldValue != fileType { refresh(newQuery: true) } }
+    }
     @Published var selection: Set<SearchResult.ID> = []
     @Published var previewURL: URL?
     @Published private(set) var previewURLs: [URL] = []
     @Published var showingFolders = false
+    @Published var showingPathDiagnosis = false
     @Published var showingIgnoreRules = false
     @Published var showingPriorityFolders = false
     @Published var selectedPriorityFolder: Int?
@@ -24,6 +54,7 @@ final class SearchModel: ObservableObject {
     @Published private(set) var priorityEditorError: String?
     @Published var showingDiskAccess = false
     @Published private(set) var diskAccessCheckFailed = false
+    @Published private(set) var commonFoldersOnly = false
     @Published var showHidden = false {
         didSet {
             if oldValue != showHidden {
@@ -157,7 +188,8 @@ final class SearchModel: ObservableObject {
         await beginIndexing()
     }
 
-    func beginIndexing() async {
+    func beginIndexing(commonFoldersOnly: Bool = false) async {
+        self.commonFoldersOnly = commonFoldersOnly
         awaitingDiskAccessSettings = false
         showingDiskAccess = false
         await start()
@@ -170,10 +202,12 @@ final class SearchModel: ObservableObject {
         do {
             let config = try IndexConfiguration.load(at: prepareConfigurationURL())
             priorityFolders = config.priorityURLs()
-            try await index.start(defaultRoots: priorityFolders, diskRoots: config.bootDiskRoots(),
+            let diskRoots = commonFoldersOnly ? [] : try config.bootDiskRoots()
+            try await index.start(defaultRoots: priorityFolders, diskRoots: diskRoots,
                                   ignorePatterns: config.ignorePatterns,
                                   maintenanceIntervalSeconds: config.maintenanceIntervalSeconds,
-                                  incrementalScanIntervalSeconds: config.incrementalScanIntervalSeconds)
+                                  incrementalScanIntervalSeconds: config.incrementalScanIntervalSeconds,
+                                  includeAutomaticDiskRoots: !commonFoldersOnly)
             ready = true
             refresh()
         } catch {
@@ -483,6 +517,23 @@ final class SearchModel: ObservableObject {
         await changeIndex(operation)
     }
 
+    func diagnosePath(_ url: URL) async throws -> PathDiagnosis {
+        let index = index
+        return try await Task.detached(priority: .userInitiated) { try index.diagnosePath(url) }.value
+    }
+
+    func searchDiagnosedPath(_ diagnosis: PathDiagnosis) {
+        if diagnosis.status == .hidden { showHidden = true }
+        searchContents = false
+        searchScope = .all
+        fileType = .all
+        query = diagnosis.path
+    }
+
+    func indexDiagnosedFolder(_ folder: URL) {
+        Task { await runManualIndex { try await index.indexFolder(folder) } }
+    }
+
     func refresh(newQuery: Bool = false) {
         needsIndexRefresh = false
         indexRefreshTask?.cancel()
@@ -528,7 +579,8 @@ final class SearchModel: ObservableObject {
         let text = query
         let includeHidden = showHidden
         let matchContents = searchContents
-        let priorityFolders = priorityFolders
+        let priorityFoldersWhenEmpty = searchScope == .automatic ? priorityFolders : nil
+        let filter = SearchFilter(folders: searchScope == .priority ? priorityFolders : nil, extensions: fileType.extensions)
         let primary = sortOrder.first
         let field: SearchOrdering.Field
         switch primary?.keyPath {
@@ -557,7 +609,8 @@ final class SearchModel: ObservableObject {
                     var next = cursor
                     repeat {
                         let page = try index.search(text, showHidden: includeHidden, searchContents: matchContents,
-                                                    priorityFoldersWhenEmpty: priorityFolders, ordering: ordering,
+                                                    priorityFoldersWhenEmpty: priorityFoldersWhenEmpty, filter: filter,
+                                                    ordering: ordering,
                                                     after: next, limit: targetCount - entries.count, cancellation: token)
                         entries.append(contentsOf: page.results.filter { seen.insert($0.id).inserted })
                         next = page.next

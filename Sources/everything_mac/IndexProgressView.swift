@@ -12,7 +12,7 @@ struct IndexProgressView: View {
             Divider()
             recentFiles
             Divider()
-            Text("已索引目录（/ 下前 3 层）")
+            Text("已索引目录（/ 下前 \(IndexInventory.maximumFolderDepth) 层）")
                 .font(.headline)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
@@ -27,18 +27,24 @@ struct IndexProgressView: View {
             } else {
                 List {
                     OutlineGroup(snapshot.folders, children: \.children) { folder in
-                        Label(folder.name, systemImage: "folder")
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(folder.path)
-                            .contextMenu {
-                                Button("忽略此文件夹及子目录") { model.ignoreFolder(folder.path) }
-                            }
+                        HStack(spacing: 6) {
+                            Label(folder.name, systemImage: "folder")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("(已索引 \(folder.fileCount.formatted()) 个文件)")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                        .help("\(folder.path) · 含子目录中的已索引文件")
+                        .contextMenu {
+                            Button("忽略此文件夹及子目录") { model.ignoreFolder(folder.path) }
+                        }
                     }
                 }
             }
         }
-        .frame(minWidth: 570, minHeight: 420)
+        .frame(minWidth: 520, minHeight: 340)
         .task { await snapshot.follow(model) }
     }
 

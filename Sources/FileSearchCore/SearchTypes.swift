@@ -20,6 +20,16 @@ public struct SearchResult: Identifiable, Equatable, Sendable {
     public var url: URL { URL(fileURLWithPath: path, isDirectory: kind == .directory) }
 }
 
+public struct SearchFilter: Sendable {
+    public let folders: [URL]?
+    public let extensions: [String]
+
+    public init(folders: [URL]? = nil, extensions: [String] = []) {
+        self.folders = folders
+        self.extensions = extensions
+    }
+}
+
 public struct SearchOrdering: Equatable, Sendable {
     public enum Field: Equatable, Sendable {
         case name

@@ -160,9 +160,8 @@ struct FileIndexTests {
         #expect(Set(["node_modules/", "site-packages/", ".venv/"]).isSubset(of: Set(defaults.ignorePatterns)))
         #expect(!defaults.priorityFolders.contains("/Applications"))
         #expect(defaults.priorityFolders.contains("~/Library/Application Support/PremiumSoft CyberTech/Navicat CC/Common/Settings/"))
-        let weChat = "~/Library/Containers/com.tencent.xinWeChat/Data"
+        let weChat = "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/"
         #expect(defaults.priorityFolders.contains(weChat))
-        #expect(!defaults.priorityFolders.contains(weChat + "/Documents"))
         let excluded = IndexExclusions(patterns: defaults.ignorePatterns)
         let weChatPath = IndexConfiguration.normalizedDirectoryPath(weChat)
         #expect(!excluded.excludes(weChatPath))
@@ -301,7 +300,7 @@ struct FileIndexTests {
         }
     }
 
-    @Test func testIndexedFolderTreeShowsThreeLevelsAndCommittedScanWork() throws {
+    @Test func testIndexedFolderTreeShowsTenLevelsAndCommittedScanWork() throws {
         let fixture = try Fixture()
         try files.createDirectory(at: fixture.database.deletingLastPathComponent(), withIntermediateDirectories: true)
         let store = try IndexStore(url: fixture.database)
@@ -312,26 +311,39 @@ struct FileIndexTests {
             try store.insert(DirectoryEntry(name: name, kind: .directory, inode: 0, hidden: hidden),
                              parent: parent, root: root)
         }
+        func insertFile(_ name: String, under parent: Int64, in root: Int64, hidden: Bool = false) throws {
+            _ = try store.insert(DirectoryEntry(name: name, kind: .file, inode: 0, hidden: hidden),
+                                 parent: parent, root: root)
+        }
         let top = try insertFolder("Workspace", under: store.rootEntry(root))
         let second = try insertFolder("team", under: top)
         let third = try insertFolder("project", under: second)
-        _ = try insertFolder("fourth-level", under: third)
+        var parent = third
+        var deepBranch: [String] = []
+        var path = "/Workspace/team/project"
+        for level in 4...11 {
+            let name = "level-\(level)"
+            parent = try insertFolder(name, under: parent)
+            path = joinPath(path, name)
+            deepBranch.append(path)
+        }
         let hidden = try insertFolder(".hidden", under: top, hidden: true)
         let blocked = try insertFolder("blocked", under: top)
         try store.block(blocked, true)
         _ = try insertFolder("behind-block", under: blocked)
-        _ = try store.insert(DirectoryEntry(name: "report.txt", kind: .file, inode: 0, hidden: false),
+        try insertFile("report.txt", under: top, in: root)
+        try insertFile("hidden.txt", under: hidden, in: root, hidden: true)
+        try insertFile("blocked.txt", under: blocked, in: root)
+        try insertFile("deep.txt", under: parent, in: root)
+        _ = try store.insert(DirectoryEntry(name: "link", kind: .symlink, inode: 0, hidden: false),
                              parent: top, root: root)
-        _ = try store.insert(DirectoryEntry(name: "hidden.txt", kind: .file, inode: 0, hidden: true),
-                             parent: hidden, root: root)
-        _ = try store.insert(DirectoryEntry(name: "blocked.txt", kind: .file, inode: 0, hidden: false),
-                             parent: blocked, root: root)
 
-        let deep = try store.createRoot("/Volumes/External/Work/Deep")
+        let volumeComponents = ["Volumes", "External", "Work", "Deep", "Archive", "2026", "Notes", "Local", "Project", "Reports", "Scans"]
+        let deep = try store.createRoot("/" + volumeComponents.joined(separator: "/"))
         try store.updateRoot(deep, volume: nil, inode: nil, event: nil, available: true, warning: nil)
+        try insertFile("external.txt", under: store.rootEntry(deep), in: deep)
         let unavailable = try store.createRoot("/Unavailable")
-        _ = try store.insert(DirectoryEntry(name: "unavailable.txt", kind: .file, inode: 0, hidden: false),
-                             parent: store.rootEntry(unavailable), root: unavailable)
+        try insertFile("unavailable.txt", under: store.rootEntry(unavailable), in: unavailable)
         let partial = try store.createRoot("/Scanning")
         let partialEntry = try store.rootEntry(partial)
         try store.beginScan(partial, at: IndexedDirectory(id: partialEntry, path: "/Scanning", recursive: true,
@@ -341,20 +353,40 @@ struct FileIndexTests {
         try store.enqueueDirectories([IndexedDirectory(id: pending, path: "/Scanning/pending", recursive: true,
                                                        hidden: false)], in: partial)
         try store.consumeDirectory(partialEntry)
+        try insertFile("cached.txt", under: pending, in: partial)
 
-        func flattenedPaths(_ folders: [IndexedFolder]) -> [String] {
-            folders.flatMap { [$0.path] + flattenedPaths($0.children ?? []) }
+        func flatten(_ folders: [IndexedFolder]) -> [IndexedFolder] {
+            folders.flatMap { [$0] + flatten($0.children ?? []) }
         }
         let index = FileIndex(database: fixture.database)
-        #expect(try index.indexInventory().fileCount == 2)
-        #expect(try index.indexInventory(showHidden: true).fileCount == 2)
-        #expect(try flattenedPaths(index.indexedFolders()) == [
-            "/Scanning", "/Volumes", "/Volumes/External", "/Volumes/External/Work",
-            "/Workspace", "/Workspace/team", "/Workspace/team/project",
-        ])
-        #expect(try flattenedPaths(index.indexedFolders(showHidden: true)).contains("/Workspace/.hidden"))
+        let preview = try index.indexInventory()
+        #expect(preview.fileCount == 4)
+        #expect(preview.folders.first(where: { $0.path == "/Scanning" })?.fileCount == 0)
+        try store.updateRoot(partial, volume: nil, inode: nil, event: nil, available: true, warning: nil)
+
+        let inventory = try index.indexInventory()
+        #expect(inventory.fileCount == 5)
+        let visible = flatten(inventory.folders)
+        let counts = Dictionary(uniqueKeysWithValues: visible.map { ($0.path, $0.fileCount) })
+        #expect(counts["/Workspace"] == 3)
+        #expect(counts["/Workspace/team/project"] == 1)
+        #expect(counts[deepBranch[deepBranch.count - 2]] == 1)
+        #expect(counts["/Volumes"] == 1)
+        #expect(counts["/Scanning"] == 1)
+        #expect(counts["/Scanning/pending"] == nil)
+
+        let withHidden = try index.indexInventory(showHidden: true)
+        #expect(withHidden.fileCount == inventory.fileCount)
+        let hiddenCounts = Dictionary(uniqueKeysWithValues: flatten(withHidden.folders).map { ($0.path, $0.fileCount) })
+        #expect(hiddenCounts["/Workspace"] == counts["/Workspace"])
+        #expect(hiddenCounts["/Workspace/.hidden"] == 1)
+        let volumePaths = (1...10).map { "/" + volumeComponents.prefix($0).joined(separator: "/") }
+        let expected = ["/Scanning"] + volumePaths + ["/Workspace", "/Workspace/team", "/Workspace/team/project"]
+            + deepBranch.dropLast()
+        #expect(visible.map(\.path) == expected)
+        #expect(counts[volumePaths[9]] == 1)
         try store.consumeDirectory(pending)
-        #expect(try flattenedPaths(index.indexedFolders()).contains("/Scanning/pending"))
+        #expect(try flatten(index.indexedFolders()).first(where: { $0.path == "/Scanning/pending" })?.fileCount == 1)
     }
 
     @Test func testContentIndexRequiresAndHonorsExplicitRun() async throws {
@@ -681,6 +713,85 @@ struct FileIndexTests {
         #expect(try index.search("", priorityFoldersWhenEmpty: []).results.isEmpty)
         #expect(try index.search("outside", priorityFoldersWhenEmpty: priorities).results.map(\.name) == ["outside.txt"])
         #expect(try index.search("ext:txt", priorityFoldersWhenEmpty: priorities).results.first?.name == "outside.txt")
+    }
+
+    @Test func testQuickFiltersCombineWithSearchSyntaxAndPagination() async throws {
+        let fixture = try Fixture()
+        let priority = try fixture.directory("reports")
+        let nested = try fixture.directory("nested", under: priority)
+        try fixture.write("report-a.pdf", in: priority)
+        try fixture.write("report-b.PDF", in: nested)
+        try fixture.write("report-c.jpg", in: priority)
+        try fixture.write("report-outside.pdf")
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root])
+
+        let filter = SearchFilter(folders: [priority, nested], extensions: ["pdf"])
+        let first = try index.search("report ext:pdf,jpg", filter: filter, limit: 1)
+        let cursor = try #require(first.next)
+        let second = try index.search("report ext:pdf,jpg", filter: filter, after: cursor)
+        #expect(Set((first.results + second.results).map(\.name)) == ["report-a.pdf", "report-b.PDF"])
+        #expect(second.next == nil)
+        #expect(try index.search("report ext:jpg", filter: filter).results.isEmpty)
+        #expect(try index.search("path:\(nested.path)", filter: filter).results.map(\.name) == ["report-b.PDF"])
+        #expect(Set(try index.search("", priorityFoldersWhenEmpty: [priority], filter: SearchFilter(extensions: ["pdf"]))
+            .results.map(\.name)) == ["report-a.pdf", "report-b.PDF", "report-outside.pdf"])
+    }
+
+    @Test func testCommonFolderModePreservesPausedDiskRootsAndManualFolders() async throws {
+        let fixture = try Fixture()
+        let priority = try fixture.directory("priority")
+        let manual = try fixture.directory("manual", under: fixture.base)
+        try fixture.write("mode-priority.txt", in: priority)
+        try fixture.write("mode-manual.txt", in: manual)
+        try fixture.write("mode-disk.txt")
+        let full = FileIndex(database: fixture.database)
+        try await full.start(defaultRoots: [priority], diskRoots: [fixture.root])
+        try await full.addRoot(manual)
+        let diskEntry = try #require(full.search("mode-disk.txt").results.first)
+        await full.stop()
+
+        let limited = FileIndex(database: fixture.database)
+        try await limited.start(defaultRoots: [priority], diskRoots: [fixture.root], includeAutomaticDiskRoots: false)
+        #expect(Set(try limited.search("mode-").results.map(\.name)) == ["mode-priority.txt", "mode-manual.txt"])
+        try await limited.rebuild()
+        #expect(try limited.search("mode-disk.txt").results.isEmpty)
+        let supplemental = try fixture.directory("supplemental")
+        try fixture.write("mode-supplemental.txt", in: supplemental)
+        try await limited.addRoot(supplemental)
+        #expect(try limited.search("mode-supplemental.txt").results.count == 1)
+        await limited.stop()
+
+        let resumed = FileIndex(database: fixture.database)
+        try await resumed.start(defaultRoots: [priority], diskRoots: [fixture.root])
+        #expect(try resumed.search("mode-disk.txt").results.first?.id == diskEntry.id)
+    }
+
+    @Test func testPathDiagnosisDistinguishesIndexedHiddenIgnoredAndMissingFiles() async throws {
+        let fixture = try Fixture()
+        let hidden = try fixture.directory(".hidden")
+        let ignored = try fixture.directory("cache")
+        let unindexed = try fixture.directory("other", under: fixture.base)
+        for folder in [fixture.root, hidden, ignored, unindexed] { try fixture.write("probe.txt", in: folder) }
+
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root], ignorePatterns: ["cache/"])
+        #expect(try index.diagnosePath(fixture.root.appendingPathComponent("probe.txt")).status == .indexed)
+        #expect(try index.diagnosePath(hidden.appendingPathComponent("probe.txt")).status == .hidden)
+        #expect(try index.diagnosePath(ignored.appendingPathComponent("probe.txt")).status == .ignored("cache/"))
+        let outside = unindexed.appendingPathComponent("probe.txt")
+        let missingFromIndex = try index.diagnosePath(outside)
+        #expect(missingFromIndex.status == .notIndexed)
+        #expect(missingFromIndex.folderToIndex.path == (try canonicalPath(unindexed.path)))
+        #expect(try index.diagnosePath(unindexed.appendingPathComponent("missing.txt")).status == .missing)
+
+        let actualPath = try canonicalPath(fixture.root.appendingPathComponent("probe.txt").path)
+        try await index.ignore([IndexIgnoreRule(path: actualPath, isDirectory: false)])
+        #expect(try index.diagnosePath(URL(fileURLWithPath: actualPath)).status == .ignored(actualPath))
+
+        try fixture.run("/bin/chmod", "000", hidden.path)
+        defer { try? fixture.run("/bin/chmod", "700", hidden.path) }
+        #expect(try index.diagnosePath(hidden).status == .accessDenied)
     }
 
     @Test func testOptInContentSearchIndexesTextAndPDFAndUpdatesWithFileChanges() async throws {

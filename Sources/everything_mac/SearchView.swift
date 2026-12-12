@@ -12,6 +12,7 @@ struct SearchView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchBar
+            quickFilters
             Divider()
             results
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -28,6 +29,10 @@ struct SearchView: View {
         .sheet(isPresented: $model.showingIgnoreRules) { ignoreRulesSheet }
         .sheet(isPresented: $model.showingPriorityFolders) { PriorityFoldersView(model: model) }
         .sheet(isPresented: $model.showingDiskAccess) { diskAccessSheet }
+        .sheet(isPresented: $model.showingPathDiagnosis) {
+            PathDiagnosisView(initialPath: model.query, diagnose: model.diagnosePath,
+                              search: model.searchDiagnosedPath, reindex: model.indexDiagnosedFolder)
+        }
         .quickLookPreview($model.previewURL, in: model.previewURLs)
         .onChange(of: model.searchContents) { _, _ in focus = .query }
         .task {
@@ -92,12 +97,45 @@ struct SearchView: View {
         .frame(height: 60)
     }
 
+    private var quickFilters: some View {
+        HStack(spacing: 12) {
+            Picker("搜索范围", selection: $model.searchScope) {
+                ForEach(SearchModel.Scope.allCases, id: \.self) { scope in Text(scope.rawValue).tag(scope) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .help("自动：搜索框留空时展示优先目录；输入关键词或选择文件类型时查找已索引目录。")
+
+            Picker("文件类型", selection: $model.fileType) {
+                ForEach(SearchModel.FileType.allCases, id: \.self) { type in Text(type.rawValue).tag(type) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            Spacer()
+            if model.commonFoldersOnly {
+                Label("常用目录模式", systemImage: "folder")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .help("本次启动索引优先目录和手动添加的目录。")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
     private var ignoreRulesSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let display = NSScreen.main?.visibleFrame.size
+        let width = min(1180, (display?.width ?? 1220) - 40)
+        let height = min(560, (display?.height ?? 640) - 80)
+        return VStack(alignment: .leading, spacing: 14) {
             Text("忽略规则").font(.title2.bold())
             if model.ignoreRules.isEmpty {
                 Text("暂无忽略规则。")
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             } else {
                 List(model.ignoreRules) { rule in
                     HStack(spacing: 10) {
@@ -112,7 +150,7 @@ struct SearchView: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .frame(minHeight: 150)
+                .frame(maxHeight: .infinity)
             }
             HStack {
                 Button("忽略自定义文件夹…") { model.chooseIgnoredFolder() }
@@ -122,7 +160,7 @@ struct SearchView: View {
             }
         }
         .padding(22)
-        .frame(width: 590)
+        .frame(width: width, height: height)
     }
 
     private var diskAccessSheet: some View {
@@ -136,7 +174,8 @@ struct SearchView: View {
                     .foregroundStyle(.secondary)
             }
             HStack {
-                Button("暂不开启") { Task { await model.beginIndexing() } }
+                Button("暂不开启，搜常用目录") { Task { await model.beginIndexing(commonFoldersOnly: true) } }
+                    .help("索引优先目录和手动添加的目录。")
                 Spacer()
                 Button("重新检查") { Task { await model.recheckDiskAccess() } }
                 Button("打开系统设置") { model.openDiskAccessSettings() }
@@ -165,13 +204,14 @@ struct SearchView: View {
                 Label("索引目录暂不可用", systemImage: "folder.badge.questionmark")
             } actions: {
                 Button("查看索引目录") { model.showingFolders = true }
+                Button("诊断路径…") { model.showingPathDiagnosis = true }
             }
         } else if model.results.isEmpty {
-            ContentUnavailableView(
-                model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "优先目录中暂无文件" : "没有匹配的文件",
-                systemImage: "magnifyingglass"
-            )
+            ContentUnavailableView {
+                Label(emptyResultsTitle, systemImage: "magnifyingglass")
+            } actions: {
+                Button("诊断路径…") { model.showingPathDiagnosis = true }
+            }
         } else {
             Table(model.results, selection: $model.selection, sortOrder: $model.sortOrder) {
                 TableColumn("名称", value: \.name) { item in
@@ -240,7 +280,7 @@ struct SearchView: View {
                             Button("选择自定义文件夹…") { model.chooseIgnoredFolder() }
                         }
                     } else {
-                        Button("忽略自定义文件夹…") { model.chooseIgnoredFolder() }
+                        Button("自定义「忽略」文件夹…") { model.chooseIgnoredFolder() }
                     }
                     Divider()
                     Button("移到废纸篓", role: .destructive) { model.moveToTrash(items) }
@@ -250,6 +290,12 @@ struct SearchView: View {
                 for item in model.selectedResults(ids) { model.open(item) }
             }
         }
+    }
+
+    private var emptyResultsTitle: String {
+        let empty = model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if empty, model.fileType == .all, model.searchScope != .all { return "优先目录中暂无文件" }
+        return "没有匹配的文件"
     }
 
     @ViewBuilder

@@ -15,6 +15,10 @@ struct EverythingMacApp: App {
     var body: some Scene {
         Window(model.appName, id: "search") {
             SearchView(model: model)
+                .background(WindowReference { delegate.searchWindow = $0 })
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
+                    if note.object as? NSWindow === delegate.searchWindow { delegate.layoutIndexProgress() }
+                }
                 .onAppear { delegate.showSearch = focusSearch }
         }
         .defaultSize(width: 1160, height: 700)
@@ -35,8 +39,12 @@ struct EverythingMacApp: App {
 
         Window("索引进度", id: "index-progress") {
             IndexProgressView(model: model)
+                .background(WindowReference { delegate.indexProgressWindow = $0 })
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                    if note.object as? NSWindow === delegate.indexProgressWindow { delegate.layoutIndexProgress() }
+                }
         }
-        .defaultSize(width: 760, height: 660)
+        .defaultSize(width: 928, height: 560)
 
         MenuBarExtra(model.appName, systemImage: "magnifyingglass") {
             Button("打开搜索") { focusSearch() }
@@ -51,7 +59,9 @@ struct EverythingMacApp: App {
     private var indexCommands: some View {
         Button("索引进度…") {
             NSApp.activate()
+            if delegate.searchWindow?.isVisible != true { openWindow(id: "search") }
             openWindow(id: "index-progress")
+            delegate.layoutIndexProgress()
         }
         Button("打开索引日志目录…") { model.openIndexLogs() }
         Divider()
@@ -100,10 +110,49 @@ struct EverythingMacApp: App {
     }
 }
 
+private struct WindowReference: NSViewRepresentable {
+    let attach: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> Observer {
+        Observer(attach: attach)
+    }
+
+    func updateNSView(_ view: Observer, context: Context) {
+        view.attach = attach
+    }
+
+    final class Observer: NSView {
+        var attach: (NSWindow) -> Void
+
+        init(attach: @escaping (NSWindow) -> Void) {
+            self.attach = attach
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { attach(window) }
+        }
+    }
+}
+
 final class EverythingMacDelegate: NSObject, NSApplicationDelegate {
     var showSearch: (() -> Void)?
+    weak var searchWindow: NSWindow?
+    weak var indexProgressWindow: NSWindow?
     private var eventHandler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?
+
+    func layoutIndexProgress() {
+        guard let parent = searchWindow, parent.isVisible,
+              let progress = indexProgressWindow, progress.isVisible else { return }
+        if progress.parent !== parent { parent.addChildWindow(progress, ordered: .above) }
+        let bounds = parent.frame
+        let frame = bounds.insetBy(dx: bounds.width * 0.1, dy: bounds.height * 0.1)
+        if progress.frame != frame { progress.setFrame(frame, display: true) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         var spec = EventTypeSpec(
