@@ -31,7 +31,8 @@ public struct SearchFilter: Sendable {
 }
 
 public struct SearchOrdering: Equatable, Sendable {
-    public enum Field: Equatable, Sendable {
+    public enum Field: String, Equatable, Codable, Sendable {
+        case path
         case name
         case modified
         case size
@@ -111,11 +112,11 @@ struct SearchQuery {
         if !word.isEmpty { words.append(word) }
 
         for word in words {
-            if word.hasPrefix("ext:"), word.count > 4 {
-                extensions.append(contentsOf: word.dropFirst(4).split(separator: ",").map {
+            if word.lowercased().hasPrefix("ext:"), word.count > 4 {
+                extensions.append(contentsOf: word.dropFirst(4).split(whereSeparator: { ",;".contains($0) }).map {
                     foldSearchText(String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")))
                 })
-            } else if word.hasPrefix("path:"), word.count > 5 {
+            } else if word.lowercased().hasPrefix("path:"), word.count > 5 {
                 paths.append(Self.expandPath(String(word.dropFirst(5))))
             } else if inferPaths && word.contains("/") && !word.contains("://") {
                 paths.append(Self.expandPath(word))

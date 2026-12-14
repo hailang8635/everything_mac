@@ -15,6 +15,7 @@ struct DirectoryReconciler {
     let excluded: String
     let ignored: Set<String>
     let configuration: IndexExclusions
+    var snapshot: [String: [DirectoryEntry]]? = nil
     var homeLibraryPath: String? = nil
     var willIndexFile: ((String) -> Void)? = nil
     var didWriteFile: ((String) -> Void)? = nil
@@ -31,7 +32,12 @@ struct DirectoryReconciler {
     func reconcileDirectory(_ directory: IndexedDirectory) throws -> (items: Int, children: [IndexedDirectory]) {
         let actual: [DirectoryEntry]
         do {
-            actual = try readDirectory(directory.path, on: location.device)
+            if let snapshot {
+                guard let rows = snapshot[directory.path] else { throw ScanFailure(path: directory.path, code: EACCES) }
+                actual = rows
+            } else {
+                actual = try readDirectory(directory.path, on: location.device)
+            }
         } catch let error as ScanFailure {
             if directory.path == location.path { throw error }
             try store.block(directory.id, true)

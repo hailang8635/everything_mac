@@ -3,12 +3,12 @@ title: "everything_mac 技术设计"
 type: synthesis
 tags: [macos, 文件搜索, 技术设计]
 sources: []
-last_updated: 2026-12-09
+last_updated: 2026-12-14
 ---
 
 # everything_mac 技术设计
 
-本文面向维护者，依据当前工作区的源码及 0.1.30 打包配置。everything_mac 是一个本地 macOS 文件搜索应用，支持按名称、路径、扩展名和正文查询。最低系统版本为 macOS 14。文件名索引默认覆盖可读取的本机 APFS 数据范围，正文索引由用户手动启动。
+本文面向维护者，依据当前工作区的源码及 0.2.0 打包配置。everything_mac 是一个本地 macOS 文件搜索应用，支持按名称、路径、扩展名和正文查询。最低系统版本为 macOS 14。文件名索引默认覆盖可读取的本机 APFS 数据范围，正文索引由用户手动启动。
 
 ## 架构
 
@@ -35,7 +35,7 @@ flowchart LR
 启动时先读取 `index-config.json`。自动范围来自本机可写 APFS Data 卷，受忽略规则和系统访问权限约束。优先目录按配置顺序处理，随后处理其余索引根，同一目录树采用深度遍历。已有索引会优先恢复可用快照，父范围覆盖子范围后由父范围承接查询，减少重复结果。
 
 1. **首次扫描或手动重建**。目录任务保存在 `pending_directories`。单个事务最多处理 128 个目录，并在目录之间检查约 2 秒的批次预算。目录条目和待办队列在同一事务提交。重启后可复用已完成快照并续跑未完成任务。
-2. **增量更新**。FSEvents 按卷监听文件变更。同一根目录内的事件按受影响目录合并，默认约每 60 秒处理一次。每批重读涉及的目录并校正新增、修改、移动和删除。变更与事件检查点一同提交。事件历史丢失、根目录变化或监听失效时，由恢复逻辑重新校验。
+2. **增量更新**。FSEvents 按卷监听文件变更。同一根目录内的事件按受影响目录合并，按 folderIntervals 最长路径匹配，未匹配时使用全局间隔。每批重读涉及的目录并校正新增、修改、移动和删除。同一根目录的慢批次仍待处理时暂缓推进事件检查点，最后一批与检查点一同提交。事件历史丢失、根目录变化或监听失效时，由恢复逻辑重新校验。
 3. **后台维护**。默认每 300 秒检查不可用根目录、监听状态和待恢复范围。实际重试取决于根目录状态和冷却时间。
 4. **正文索引**。用户可手工处理全部可用索引范围或指定文件夹。程序按批提取 UTF-8、带 BOM 的 UTF-16 文本及 PDF 文字层，支持多种源码扩展名。文本最大 8 MiB，PDF 文件最大 64 MiB，提取文本最多 8 MiB。正文提交前复核文件身份、大小及时间戳。修改或删除文件时，SQLite 触发器使旧正文失效，下一次手动正文任务可重新提取。
 
@@ -61,6 +61,17 @@ flowchart LR
 Swift Package Manager 产出 Release 可执行文件。`scripts/build-app.sh` 创建应用包，从 `Packaging/everything_mac.png` 生成 ICNS，并复制 Info.plist 和默认配置。当前脚本使用临时签名。重新编译后签名可能变化，系统可能要求为新包重新授权。 [Apple 代码签名说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)
 
 完全磁盘访问由 macOS 设置授权。微信、WPS 等其他应用的容器还受系统应用数据访问策略约束。索引器保留具体路径和原始系统错误，以便区分不可访问、忽略规则和查询过滤。 [Apple 应用容器保护说明](https://developer.apple.com/documentation/xcode/protecting-local-app-data-using-containers)
+
+## 0.2.0 查询与结果
+
+- SearchReader 对普通词沿用 FTS5 及子串校验。AdvancedQuery 编译组合条件，绑定参数，按 Europe/Rome 计算相对日期区间。路径排序使用完整折叠路径与条目 ID 作为游标。
+- SearchRequest 统一桌面和 emac 的查询选项。SearchExport 在读事务中遍历所有匹配项，临时文件成功写完后才替换目标。DuplicateFinder 按大小分组后分块 SHA-256，去除同设备同 inode 的重复引用。
+- SearchLibrary 将自定义书签和用户选择开启的历史保存在本机偏好设置。ResultViews 按需请求缩略图，预览栏用 QLPreviewView。
+- 显式选择的共享记录来源摘要，ShareSnapshot 在后台读取完整元数据快照，校验挂载身份后由写队列合并。默认 300 秒轮询。实际共享协议兼容性见 [[docs/sdd/iterations/main/search-upgrade/04-validate|本次验证]]。
+
+## 知识冲突
+
+0.1.30 的目录选择仅支持本机 APFS，新版增设独立的网络共享入口。旧配置三组忽略字段迁移为 ignorePatterns。原有 60 秒全局批次仍是回退值，默认常用目录使用更短间隔。
 
 ## 源码入口
 

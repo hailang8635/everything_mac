@@ -75,6 +75,8 @@ struct EverythingMacApp: App {
             model.chooseFolder(reindex: true)
         }
         .disabled(model.indexingManually || model.showingDiskAccess)
+        Button("添加网络共享目录…") { focusSearch(); model.chooseShare() }
+            .disabled(model.showingDiskAccess)
         Button("优先文件夹…") {
             focusSearch()
             model.editPriorityFolders()

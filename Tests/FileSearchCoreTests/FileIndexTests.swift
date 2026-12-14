@@ -554,6 +554,109 @@ struct FileIndexTests {
         await index.stop()
     }
 
+    @Test func advancedQueriesAndDuplicateContents() async throws {
+        let f = try Fixture()
+        let folder = try f.directory("A B")
+        let first = folder.appendingPathComponent("预算1.PDF")
+        try Data("a,b".utf8).write(to: first)
+        try Data("a,b".utf8).write(to: f.root.appendingPathComponent("协议.docx"))
+        try Data("abc".utf8).write(to: f.root.appendingPathComponent("预算2备份.pdf"))
+        try files.linkItem(at: first, to: f.root.appendingPathComponent("linked.txt"))
+        let index = FileIndex(database: f.database)
+        try await index.start(defaultRoots: [f.root])
+        #expect(try index.search("ext:pdf;docx").results.count == 3)
+        #expect(try index.search("*.pdf").results.count == 2)
+        #expect(try index.search("预算?.pdf").results.count == 1)
+        #expect(try index.search("path:\"\(folder.path)\" *.pdf").results.count == 1)
+        #expect(try index.search("!*.pdf file:").results.count == 2)
+        #expect(try index.search("*.pdf | *.docx").results.count == 3)
+        #expect(try index.search("!path:\"\(folder.path)\" file:").results.count == 3)
+        #expect(try index.search("(预算 | 协议) !备份 size:>=3 dm:today").results.count == 2)
+        #expect(try index.search("folder:\"A B\"").results.count == 1)
+        #expect(try index.search("file: !path:\"A B\"").results.count == 3)
+        #expect(try index.search("regex:\"^预算[0-9]\\.pdf$\"").results.count == 1)
+        #expect(throws: IndexFailure.self) { try index.search("size:abc") }
+        let all = try index.search("file:").results
+        let matches = try DuplicateFinder.find(all, cancellation: SearchCancellation())
+        #expect(matches.groups.map(\.count) == [2])
+        let token = SearchCancellation()
+        token.cancel()
+        #expect(throws: CancellationError.self) { try DuplicateFinder.find(all, cancellation: token) }
+        await index.stop()
+    }
+
+    @Test func exportAllUsesOneSnapshotBeyondFirstPage() async throws {
+        let f = try Fixture()
+        for i in 0..<211 { try f.write("item,\(i).txt") }
+        let index = FileIndex(database: f.database)
+        try await index.start(defaultRoots: [f.root])
+        let request = SearchRequest(text: "*.txt", ordering: .init(field: .path))
+        let file = f.base.appendingPathComponent("test.csv")
+        try index.export(request, to: file, format: .csv)
+        let csv = try String(contentsOf: file, encoding: .utf8)
+        #expect(csv.split(whereSeparator: \.isNewline).count == 212)
+        let json = f.base.appendingPathComponent("selected.json")
+        let page = try index.search("*.txt", limit: 3)
+        try index.export(request, selected: page.results, to: json, format: .json)
+        let rows = try JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [[String: Any]]
+        #expect(rows?.count == 3)
+        #expect(csv.contains("\"item,10.txt\""))
+        await index.stop()
+    }
+
+    @Test func fastFolderDoesNotLosePendingSiblingOnRestart() async throws {
+        let fixture = try Fixture()
+        let fast = try fixture.directory("fast")
+        let slow = try fixture.directory("slow")
+        let index = FileIndex(database: fixture.database)
+        try await index.start(defaultRoots: [fixture.root], incrementalScanIntervalSeconds: 60,
+                              folderIntervals: [fixture.root.path: 30, fast.path: 1])
+        try fixture.run("/usr/bin/touch", slow.appendingPathComponent("pending.txt").path)
+        try fixture.run("/usr/bin/touch", fast.appendingPathComponent("immediate.txt").path)
+        try await eventually("快目录应先可见", timeout: 3) {
+            try index.search("immediate").results.count == 1
+        }
+        #expect(try index.search("pending").results.isEmpty)
+        await index.stop()
+        try await index.start(defaultRoots: [fixture.root])
+        try await eventually("重启回放慢目录") { try index.search("pending").results.count == 1 }
+        await index.stop()
+    }
+
+    @Test func disconnectedShareHidesCachedResultsAndReappears() async throws {
+        let fixture = try Fixture()
+        let marker = fixture.base.appendingPathComponent("offline")
+        try fixture.write("remote.pdf")
+        let path = try canonicalPath(fixture.root.path)
+        let index = FileIndex(database: fixture.database, configuration: nil, homeLibraryPath: "/unused",
+            readShare: { path, _, _, _ in
+                if FileManager.default.fileExists(atPath: marker.path) { throw IndexFailure("offline") }
+                let location = try RootLocation(path: path)
+                return ShareSnapshot(location: location, rows: [path: try readDirectory(path, on: location.device)])
+            }, onLogError: { _ in }, onUpdate: { _ in })
+        try await index.start()
+        await index.stop()
+        let db = try IndexStore(url: fixture.database)
+        let id = try db.createRoot(path)
+        try db.updateRoot(id, volume: "share:fixture", inode: nil, event: nil, available: false, warning: nil)
+        try await index.start(networkScanIntervalSeconds: 1)
+        try await eventually("共享可见") { try index.search("remote").results.count == 1 }
+        try Data().write(to: marker)
+        try await eventually("断线隐藏旧结果") { try index.search("remote").results.isEmpty }
+        try files.removeItem(at: marker)
+        try await eventually("重连恢复") { try index.search("remote").results.count == 1 }
+        await index.stop()
+    }
+
+    @Test func networkRegistrationRejectsLocalDirectory() async throws {
+        let fixture = try Fixture()
+        let index = FileIndex(database: fixture.database)
+        try await index.start()
+        await #expect(throws: IndexFailure.self) { try await index.addNetworkRoot(fixture.root) }
+        #expect(try index.search("").results.isEmpty)
+        await index.stop()
+    }
+
     @Test func testTimedIncrementalScanBatchesNewFilesAndCommitsTheirCheckpoint() async throws {
         let fixture = try Fixture()
         let left = try fixture.directory("left")

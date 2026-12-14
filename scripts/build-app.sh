@@ -5,6 +5,7 @@ project_dir="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$project_dir"
 
 swift build --configuration release --product everything_mac "$@"
+swift build --configuration release --product emac "$@"
 binary_dir="$(swift build --configuration release --show-bin-path "$@")"
 bundle="$project_dir/dist/everything_mac.app"
 
@@ -25,6 +26,8 @@ done
 /usr/bin/iconutil --convert icns --output "$icon_work/everything_mac.icns" "$iconset"
 
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+install -m 755 "$binary_dir/emac" "$bundle/Contents/MacOS/emac"
+/usr/bin/codesign --force --sign - "$bundle/Contents/MacOS/emac"
 install -m 755 "$binary_dir/everything_mac" "$bundle/Contents/MacOS/everything_mac"
 install -m 644 "$project_dir/Packaging/Info.plist" "$bundle/Contents/Info.plist"
 install -m 644 "$icon_work/everything_mac.icns" "$bundle/Contents/Resources/everything_mac.icns"

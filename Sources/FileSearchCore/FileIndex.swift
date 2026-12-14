@@ -62,7 +62,7 @@ public final class FileIndex: @unchecked Sendable {
         var lastEvent: UInt64 = 0
     }
 
-    private let url: URL
+    let url: URL
     private let queue = DispatchQueue(label: "everything_mac.Index", qos: .utility)
     private let eventQueue = DispatchQueue(label: "everything_mac.Events", qos: .utility)
     private let ignoreRequestLock = NSLock()
@@ -72,7 +72,11 @@ public final class FileIndex: @unchecked Sendable {
     private var store: IndexStore?
     private var active: [Int64: ActiveRoot] = [:]
     private var maintenance: DispatchSourceTimer?
-    private var incrementalScan: DispatchSourceTimer?
+    private var timers: [DispatchSourceTimer] = []
+    private var folderRules: [(path: String, seconds: UInt32)] = []
+    private var defaultInterval: UInt32 = 0
+    private var shares: [String: String] = [:]
+    private var polling: [Int64: UUID] = [:]
     private var pendingChanges: [Int64: PendingChanges] = [:]
     private var writerLock: Int32 = -1
     private var revision: UInt64 = 0
@@ -92,6 +96,7 @@ public final class FileIndex: @unchecked Sendable {
     private let excludedDirectory: String
     private let homeLibraryPath: String
     private let configurationURL: URL?
+    private let readShare: ShareSnapshot.Reader
 
     public convenience init(database: URL, configuration: URL? = nil,
                             onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
@@ -106,8 +111,10 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     init(database: URL, configuration: URL? = nil, homeLibraryPath: String,
+         readShare: @escaping ShareSnapshot.Reader = ShareSnapshot.read,
          onLogError: @escaping @Sendable (String) -> Void = { _ in },
          onUpdate: @escaping @Sendable (IndexUpdate) -> Void = { _ in }) {
+        self.readShare = readShare
         url = database
         configurationURL = configuration
         excludedDirectory = database.deletingLastPathComponent().resolvingSymlinksInPath().path
@@ -122,7 +129,7 @@ public final class FileIndex: @unchecked Sendable {
 
     deinit {
         maintenance?.cancel()
-        incrementalScan?.cancel()
+        timers.forEach { $0.cancel() }
         if writerLock >= 0 { close(writerLock) }
     }
 
@@ -130,6 +137,8 @@ public final class FileIndex: @unchecked Sendable {
                       ignoredDirectoryNames: [String] = [], ignorePatterns: [String]? = nil,
                       maintenanceIntervalSeconds: UInt32 = IndexConfiguration.defaultMaintenanceIntervalSeconds,
                       incrementalScanIntervalSeconds: UInt32 = 0,
+                      folderIntervals: [String: UInt32] = [:],
+                      networkScanIntervalSeconds: UInt32 = 300,
                       includeAutomaticDiskRoots: Bool = true) async throws {
         try await perform { [self] in
             guard self.store == nil else { return }
@@ -167,6 +176,10 @@ public final class FileIndex: @unchecked Sendable {
                 close(lock)
                 throw error
             }
+            self.shares = Dictionary(uniqueKeysWithValues: roots.compactMap { root in
+                guard let identity = root.volume, identity.hasPrefix("share:") else { return nil }
+                return (root.path, identity)
+            })
             self.writerLock = lock
             self.store = store
             self.removeExpiredIndexLogs()
@@ -189,11 +202,20 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             self.maintenance = self.scheduleTimer(every: maintenanceIntervalSeconds) { [weak self] in self?.maintain() }
-            if incrementalScanIntervalSeconds > 0 {
-                self.incrementalScan = self.scheduleTimer(every: incrementalScanIntervalSeconds) { [weak self] in
-                    self?.applyPendingChanges()
-                }
+            self.defaultInterval = incrementalScanIntervalSeconds
+            self.folderRules = []
+            for (key, value) in folderIntervals {
+                self.folderRules.append((IndexConfiguration.normalizedDirectoryPath(key), value))
             }
+            self.folderRules.sort { $0.path.count > $1.path.count }
+            for seconds in Set(folderIntervals.values).union([incrementalScanIntervalSeconds]) where seconds > 0 {
+                self.timers.append(self.scheduleTimer(every: seconds) { [weak self] in
+                    self?.applyPendingChanges(interval: seconds)
+                })
+            }
+            self.timers.append(self.scheduleTimer(every: max(1, networkScanIntervalSeconds)) { [weak self] in
+                self?.refreshShares()
+            })
         }
     }
 
@@ -212,8 +234,10 @@ public final class FileIndex: @unchecked Sendable {
             queue.async {
                 self.maintenance?.cancel()
                 self.maintenance = nil
-                self.incrementalScan?.cancel()
-                self.incrementalScan = nil
+                self.timers.forEach { $0.cancel() }
+                self.timers.removeAll()
+                self.polling.removeAll()
+                self.shares.removeAll()
                 self.pendingChanges.removeAll()
                 self.active.removeAll()
                 try? self.store?.database.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -303,7 +327,10 @@ public final class FileIndex: @unchecked Sendable {
     public func removeRoot(_ id: Int64) async throws {
         try await perform {
             let store = try self.requireStore()
+            let removedPath = try store.roots().first { $0.id == id }?.path
             try store.removeRoot(id)
+            if let removedPath { self.shares[removedPath] = nil }
+            self.polling[id] = nil
             self.automaticDiskPaths = try store.diskRoots()
             self.active[id] = nil
             self.publish(store, changed: true)
@@ -711,7 +738,9 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func isIgnored(_ path: String, isDirectory: Bool = true) -> Bool {
-        if ignoredPaths.contains(path) || configurationExclusions.excludes(path, isDirectory: isDirectory) { return true }
+        let remote = path.hasPrefix("/Volumes/") && shares.keys.contains { containsPath($0, path) }
+        if ignoredPaths.contains(path) || configurationExclusions.exclusionRule(for: path, isDirectory: isDirectory,
+                                                                            mountedShare: remote) != nil { return true }
         if ignoredDirectories.isEmpty { return false }
         var parent = path
         while parent != "/" && !parent.isEmpty {
@@ -830,6 +859,10 @@ public final class FileIndex: @unchecked Sendable {
     private func connect(_ root: IndexedRoot, in store: IndexStore, force: Bool, cachedOnly: Bool = false) -> Bool {
         guard rootIsInScope(root.path), !isIgnored(root.path) else { return false }
         do {
+            if let identity = shares[root.path] {
+                if !cachedOnly { poll(root, identity: identity) }
+                return false
+            }
             let saved = try store.savedScan(root.id)
             if cachedOnly && saved?.completedAt == nil && (saved != nil || root.event == nil) { return false }
             let location = try RootLocation(path: root.path)
@@ -970,18 +1003,38 @@ public final class FileIndex: @unchecked Sendable {
             .filter { !$0.has(kFSEventStreamEventFlagHistoryDone) && $0.id < UInt64.max }
             .map(\.id).max() ?? 0
         changes.lastEvent = max(changes.lastEvent, event)
-        if incrementalScan == nil {
-            apply(changes, to: id, in: store)
-        } else {
-            pendingChanges[id] = changes
-        }
+        pendingChanges[id] = changes
+        flush(id, interval: 0, store: store)
     }
 
-    private func applyPendingChanges() {
+    private func applyPendingChanges(interval: UInt32) {
         guard let store else { return }
-        let changes = pendingChanges
-        pendingChanges.removeAll(keepingCapacity: true)
-        for (root, batch) in changes { apply(batch, to: root, in: store) }
+        for id in Array(pendingChanges.keys) { flush(id, interval: interval, store: store) }
+    }
+
+    private func flush(_ id: Int64, interval: UInt32, store: IndexStore) {
+        guard var pending = pendingChanges[id], active[id]?.token == pending.token else {
+            pendingChanges[id] = nil
+            return
+        }
+        var batch = PendingChanges(token: pending.token)
+        for (path, recursive) in pending.directories {
+            let rule = folderRules.first { containsPath($0.path, path) }
+            let seconds = defaultInterval == 0 ? 0 : (rule?.seconds ?? defaultInterval)
+            if seconds == interval {
+                batch.directories[path] = recursive
+                pending.directories[path] = nil
+            }
+        }
+        guard !batch.directories.isEmpty || (pending.directories.isEmpty && interval == defaultInterval) else { return }
+        // Never advance the durable event cursor past changes still waiting for a slower timer.
+        if pending.directories.isEmpty {
+            batch.lastEvent = pending.lastEvent
+            pendingChanges[id] = nil
+        } else {
+            pendingChanges[id] = pending
+        }
+        apply(batch, to: id, in: store)
     }
 
     private func apply(_ changes: PendingChanges, to id: Int64, in store: IndexStore) {
@@ -1074,7 +1127,7 @@ public final class FileIndex: @unchecked Sendable {
     private func reconciler(_ id: Int64, connection: ActiveRoot, store: IndexStore,
                             recordFile: ((String) -> Void)? = nil) -> DirectoryReconciler {
         DirectoryReconciler(store: store, root: id, location: connection.location,
-                            excluded: excludedDirectory, ignored: ignoredPaths, configuration: configurationExclusions,
+                            excluded: self.excludedDirectory, ignored: self.ignoredPaths, configuration: self.configurationExclusions,
                             homeLibraryPath: homeLibraryPath,
                             willIndexFile: { path in
                                 guard let recordFile else { return }
@@ -1120,7 +1173,7 @@ public final class FileIndex: @unchecked Sendable {
         guard let store else { return }
         removeExpiredIndexLogs()
         guard let roots = try? orderedRoots(in: store) else { return }
-        for root in roots where !isIgnored(root.path) && !isCovered(root.path, in: store) {
+        for root in roots where shares[root.path] == nil && !isIgnored(root.path) && !isCovered(root.path, in: store) {
             guard let connection = active[root.id] else {
                 connect(root, in: store, force: false)
                 continue
@@ -1156,5 +1209,72 @@ public final class FileIndex: @unchecked Sendable {
             workingPath: scanProgress?.currentPath ?? working, revision: revision, progress: scanProgress,
             ignoreRules: ignoreRules, recentFilePaths: recentFiles.newestFirst
         ))
+    }
+}
+
+extension FileIndex {
+    /// Explicit opt-in only. Persist a digest of the share source so a different volume cannot replace it.
+    public func addNetworkRoot(_ url: URL) async throws {
+        let path = try canonicalPath(url.path)
+        let location = try RootLocation(path: path, network: true)
+        guard let identity = location.shareIdentity else { throw IndexFailure("无法识别共享卷。") }
+        try await perform {
+            let store = try self.requireStore()
+            guard self.configurationExclusions.exclusionRule(for: path, isDirectory: true, mountedShare: true) == nil,
+                  !self.ignoredPaths.contains(path) else { throw IndexFailure("此目录被忽略规则排除。") }
+            guard !self.shares.keys.contains(where: { containsPath($0, path) || containsPath(path, $0) }) else {
+                throw IndexFailure("此网络目录与已添加的共享范围重叠。")
+            }
+            let id = try store.database.transaction {
+                let id = try store.insertRoot(path)
+                try store.updateRoot(id, volume: identity, inode: location.inode, event: nil,
+                                     available: false, warning: "正在读取网络目录…")
+                return id
+            }
+            self.shares[path] = identity
+            self.publish(store)
+            if let root = try store.roots().first(where: { $0.id == id }) { self.poll(root, identity: identity) }
+        }
+    }
+
+    private func refreshShares() {
+        guard !shares.isEmpty, let store, let roots = try? store.roots() else { return }
+        for root in roots where !isIgnored(root.path) {
+            if let identity = shares[root.path] { poll(root, identity: identity) }
+        }
+    }
+
+    private func poll(_ root: IndexedRoot, identity: String) {
+        guard polling[root.id] == nil else { return }
+        let token = UUID()
+        polling[root.id] = token
+        let config = configurationExclusions
+        let ignored = ignoredPaths
+        // Network reads can stall. Never hold a SQLite transaction or block the local event queue during I/O.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let reader = self?.readShare else { return }
+            let snapshot = Result { try reader(root.path, identity, config, ignored) }
+            self?.queue.async { [weak self] in
+                guard let self, polling[root.id] == token, let store else { return }
+                polling[root.id] = nil
+                guard shares[root.path] == identity, !isIgnored(root.path) else { return }
+                do {
+                    let result = try snapshot.get()
+                    try store.database.transaction {
+                        let scanner = DirectoryReconciler(store: store, root: root.id, location: result.location,
+                            excluded: self.excludedDirectory, ignored: self.ignoredPaths, configuration: self.configurationExclusions,
+                            snapshot: result.rows)
+                        try scanner.reconcile(IndexedDirectory(id: store.rootEntry(root.id), path: root.path,
+                                                               recursive: true, hidden: false))
+                        let partial = try store.hasBlockedEntries(in: root.id)
+                        try store.updateRoot(root.id, volume: identity, inode: result.location.inode, event: nil,
+                            available: true, warning: partial ? "网络共享部分目录不可访问" : nil)
+                    }
+                    publish(store, changed: true)
+                } catch {
+                    fail(root, in: store, error: IndexFailure("共享暂不可用，将定期重试。\(error.localizedDescription)"))
+                }
+            }
+        }
     }
 }

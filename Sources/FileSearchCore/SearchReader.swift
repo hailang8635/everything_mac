@@ -10,15 +10,17 @@ enum SearchReader {
 
     static func search(url: URL, text: String, showHidden: Bool, searchContents: Bool, priorityFoldersWhenEmpty: [URL]?,
                        filter: SearchFilter, ordering: SearchOrdering, after: SearchCursor?,
-                       limit: Int, cancellation: SearchCancellation) throws -> SearchPage {
+                       limit: Int, cancellation: SearchCancellation,
+                       visit: ((SearchResult) throws -> Void)? = nil) throws -> SearchPage {
         let database = try SQLiteConnection(url: url, readOnly: true)
         return try database.withCancellation(cancellation) {
             try database.execute("BEGIN")
             defer { try? database.execute("ROLLBACK") }
 
-            let query = SearchQuery(text, inferPaths: !searchContents)
+            let advanced = try AdvancedQuery(text, body: searchContents, database: database)
+            let query = SearchQuery(advanced == nil ? text : "", inferPaths: !searchContents)
             let matchBody = searchContents && !query.terms.isEmpty
-            let joinBody = matchBody ? "JOIN entry_contents c ON c.entry_id = e.id" : ""
+            let joinBody = advanced?.needsBody == true ? "LEFT JOIN entry_contents c ON c.entry_id = e.id" : matchBody ? "JOIN entry_contents c ON c.entry_id = e.id" : ""
             let matchColumn = matchBody ? "c.body" : "e.folded"
             let trigramTable = matchBody ? "entry_body_fts" : "entry_names"
             var definitions = [blockedDirectories]
@@ -49,7 +51,11 @@ enum SearchReader {
                 if emptySearch { conditions.append("e.kind = 1") }
             }
             var pathBindings: [SQLiteValue] = []
-            var searchesPathFragments = false
+            var searchesPathFragments = advanced?.needsPath == true || ordering.field == .path
+            if let advanced {
+                conditions.append(advanced.predicate)
+                pathBindings.append(contentsOf: advanced.bindings)
+            }
             for path in query.paths {
                 let canonical = path.hasPrefix("/") ? try? canonicalPath(path) : nil
                 if let canonical, let scope = try directoryID(canonical, database: database) {
@@ -97,17 +103,18 @@ enum SearchReader {
             }
             let numericSort: (column: String, resultIndex: Int32)?
             switch ordering.field {
-            case .name: numericSort = nil
+            case .name, .path: numericSort = nil
             case .size: numericSort = ("e.size_bytes", 6)
             case .modified: numericSort = ("e.modified_ms", 7)
             case .accessed: numericSort = ("e.accessed_ms", 8)
             }
             let direction = ordering.ascending ? "ASC" : "DESC"
             let comparison = ordering.ascending ? ">" : "<"
-            let nameOrder = "e.folded \(direction), e.id \(direction)"
+            let sortKey = ordering.field == .path ? "folder.folded || '/' || e.folded" : "e.folded"
+            let nameOrder = "\(sortKey) \(direction), e.id \(direction)"
             let order = numericSort.map { "\($0.column) \(direction) NULLS LAST, \(nameOrder)" } ?? nameOrder
             if let after, after.ordering == ordering {
-                let nameCursor = "(e.folded, e.id) \(comparison) (?, ?)"
+                let nameCursor = "(\(sortKey), e.id) \(comparison) (?, ?)"
                 if let column = numericSort?.column {
                     if let value = after.sortValue {
                         conditions.append("(\(column) IS NULL OR (\(column), e.folded, e.id) \(comparison) (?, ?, ?))")
@@ -125,12 +132,12 @@ enum SearchReader {
             let joinPathIndex = searchesPathFragments ? "JOIN folder_paths folder ON folder.id = e.parent_id" : ""
             let selection = try database.prepare("""
                 WITH RECURSIVE \(definitions.joined(separator: ", "))
-                SELECT e.id, e.name, e.folded, e.kind, e.parent_id, r.path, e.size_bytes, e.modified_ms, e.accessed_ms
+                SELECT e.id, e.name, e.folded, e.kind, e.parent_id, r.path, e.size_bytes, e.modified_ms, e.accessed_ms, \(sortKey)
                 FROM entries e JOIN roots r ON r.id = e.root_id \(joinBody) \(joinPathIndex)
                 WHERE \(conditions.joined(separator: " AND "))
                 ORDER BY \(order) LIMIT ?
                 """)
-            bindings.append(.integer(Int64(limit + 1)))
+            bindings.append(.integer(visit == nil ? Int64(limit + 1) : -1))
             try selection.bind(bindings)
 
             let ancestors = try database.prepare("SELECT parent_id, name FROM entries WHERE id = ?")
@@ -147,14 +154,16 @@ enum SearchReader {
                 let path = try pathForParent(
                     selection.integer(4), rootPath: selection.text(5), statement: ancestors, cache: &pathCache
                 )
-                results.append(SearchResult(
+                let result = SearchResult(
                     id: id, name: name, path: joinPath(path, name),
                     kind: FileKind(rawValue: Int(selection.integer(3))) ?? .other,
                     sizeBytes: selection.optionalInteger(6),
                     modificationDate: date(selection.optionalInteger(7)),
                     lastAccessDate: date(selection.optionalInteger(8))
-                ))
-                next = SearchCursor(ordering: ordering, folded: selection.text(2), id: id,
+                )
+                if let visit { try visit(result); continue }
+                results.append(result)
+                next = SearchCursor(ordering: ordering, folded: selection.text(9), id: id,
                                     sortValue: numericSort.flatMap { selection.optionalInteger($0.resultIndex) })
             }
             return SearchPage(results: results, next: nil)

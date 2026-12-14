@@ -64,11 +64,19 @@ public struct PathDiagnosis: Equatable, Sendable {
         } else {
             IndexExclusions(patterns["ignoredPaths"] ?? [], directoryNames: patterns["ignoredDirectoryNames"] ?? [])
         }
-        if let rule = exclusions.exclusionRule(for: path, isDirectory: isDirectory) { return .ignored(rule) }
+        let shares = try database.prepare("SELECT path FROM roots WHERE volume LIKE 'share:%'")
+        var mountedShare = false
+        while try shares.step() {
+            if containsPath(shares.text(0), path) { mountedShare = true; break }
+        }
+        if let rule = exclusions.exclusionRule(for: path, isDirectory: isDirectory, mountedShare: mountedShare) {
+            return .ignored(rule)
+        }
 
         let exactRule = try database.prepare("SELECT is_directory FROM ignored_paths WHERE path = ?")
         var current = path
         while !current.isEmpty {
+            if mountedShare && current == "/Volumes" { break }
             try exactRule.bind([.text(current)])
             if try exactRule.step(), current == path || exactRule.integer(0) != 0 { return .ignored(current) }
             if current == "/" { break }

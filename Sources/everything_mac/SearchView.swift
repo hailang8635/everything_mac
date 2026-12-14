@@ -11,11 +11,44 @@ struct SearchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            SearchTools(model: model)
+                .padding(.top, 10)
+            Divider()
             searchBar
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard let folder = urls.first, folder.isFileURL,
+                          (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+                    guard !folder.path.contains("\"") else {
+                        model.errorMessage = "此目录包含双引号，请直接粘贴完整路径。"
+                        return false
+                    }
+                    model.searchScope = .all
+                    model.query = "path:\"\(folder.path)\" " + model.query
+                    focus = .query
+                    return true
+                }
             quickFilters
             Divider()
-            results
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HSplitView {
+                results
+                    .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+                    .onCopyCommand {
+                        guard focus != .query else { return [] }
+                        return model.selectedResults(model.selection).map { NSItemProvider(object: $0.url as NSURL) }
+                    }
+                    .onKeyPress(characters: CharacterSet(charactersIn: "cC"), phases: .down) { key in
+                        guard focus != .query, !model.selection.isEmpty else { return .ignored }
+                        let items = model.selectedResults(model.selection)
+                        if key.modifiers == [.command, .shift] { model.copyPaths(items) }
+                        else if key.modifiers == .command { model.copyFiles(items) }
+                        else { return .ignored }
+                        return .handled
+                    }
+                if model.previewPane {
+                    PreviewPane(item: model.selectedResults(model.selection).first)
+                        .frame(minWidth: 260, idealWidth: 340, maxWidth: 600, maxHeight: .infinity)
+                }
+            }
             Divider()
             statusBar
         }
@@ -67,7 +100,10 @@ struct SearchView: View {
                 .font(.system(size: 20))
                 .focused($focus, equals: .query)
                 .accessibilityLabel(model.searchContents ? "搜索文件内容" : "搜索文件名或路径")
-                .onSubmit { model.open(model.selectedResults(model.selection).first ?? model.results.first) }
+                .onSubmit {
+                    model.remember()
+                    model.open(model.selectedResults(model.selection).first ?? model.results.first)
+                }
                 .onKeyPress(.downArrow) {
                     guard let first = model.results.first else { return .ignored }
                     model.selection = [first.id]
@@ -189,12 +225,15 @@ struct SearchView: View {
 
     @ViewBuilder
     private var results: some View {
-        if model.roots.isEmpty {
+        if let message = model.queryError {
+            ContentUnavailableView(message, systemImage: "text.magnifyingglass")
+        } else if model.roots.isEmpty {
             ContentUnavailableView {
                 Label("选择要搜索的目录", systemImage: "folder")
             } actions: {
                 Button("添加目录…") { model.chooseFolder() }
                     .buttonStyle(.borderedProminent)
+                Button("网络共享…") { model.chooseShare() }
             }
         } else if model.results.isEmpty, model.workingPath != nil || model.searching || model.indexingContents {
             ProgressView(model.indexingContents ? "正在索引正文…" : "正在读取索引…")
@@ -213,82 +252,108 @@ struct SearchView: View {
                 Button("诊断路径…") { model.showingPathDiagnosis = true }
             }
         } else {
-            Table(model.results, selection: $model.selection, sortOrder: $model.sortOrder) {
-                TableColumn("名称", value: \.name) { item in
-                    Label(item.name, systemImage: item.kind == .directory ? "folder" : "doc")
-                        .lineLimit(1)
-                        .help(item.name)
-                }
-                .width(min: 155, ideal: 300)
-                TableColumn("所在目录") { item in
-                    Text(item.folder)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                        .help(item.folder)
-                }
-                .width(min: 160, ideal: 360)
-                TableColumn("最近访问", sortUsing: KeyPathComparator(\SearchResult.lastAccessDate)) { item in
-                    dateCell(item.lastAccessDate)
-                }
-                .width(min: 132, ideal: 158)
-                TableColumn("修改时间", sortUsing: KeyPathComparator(\SearchResult.modificationDate)) { item in
-                    dateCell(item.modificationDate)
-                }
-                .width(min: 132, ideal: 158)
-                TableColumn("大小", sortUsing: KeyPathComparator(\SearchResult.sizeBytes)) { item in
-                    if let bytes = item.sizeBytes {
-                        Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                            .lineLimit(1)
-                            .help("\(bytes) 字节")
-                    } else {
-                        Text("—").foregroundStyle(.secondary)
+            if model.thumbnails {
+                ThumbnailResults(model: model)
+                    .focusable()
+                    .focused($focus, equals: .table)
+                    .onTapGesture { focus = .table }
+                    .onKeyPress(.space) {
+                        model.preview(model.selectedResults(model.selection))
+                        return .handled
                     }
-                }
-                .width(min: 68, ideal: 95)
-            }
-            .focused($focus, equals: .table)
-            .onKeyPress(.return) {
-                let items = model.selectedResults(model.selection)
-                guard !items.isEmpty else { return .ignored }
-                for item in items { model.open(item) }
-                return .handled
-            }
-            .onKeyPress(.space) {
-                let items = model.selectedResults(model.selection)
-                guard !items.isEmpty else { return .ignored }
-                model.preview(items)
-                return .handled
-            }
-            .contextMenu(forSelectionType: SearchResult.ID.self) { ids in
-                let items = model.selectedResults(ids)
-                if !items.isEmpty {
-                    Button("打开") { for item in items { model.open(item) } }
-                    Button("快速预览") { model.preview(items) }
-                    Button("在 Finder 中显示") { model.reveal(items) }
-                    Button("复制路径") { model.copyPaths(items) }
-                    Divider()
-                    Button(items.count > 1 ? "忽略选中项" : items[0].kind == .directory ? "忽略此文件夹及子目录" : "忽略此文件") {
-                        model.ignore(items)
+                    .onKeyPress(.return) {
+                        model.open(model.selectedResults(model.selection).first)
+                        return .handled
                     }
-                    if items.count == 1, let item = items.first {
-                        Menu("忽略上级文件夹") {
-                            ForEach(model.ancestorFolders(of: item), id: \.self) { path in
-                                Button(path) { model.ignoreFolder(path) }
-                            }
-                            Divider()
-                            Button("选择自定义文件夹…") { model.chooseIgnoredFolder() }
+            } else {
+                resultTable
+            }
+        }
+    }
+
+    private var resultTable: some View {
+        Table(of: SearchResult.self, selection: $model.selection, sortOrder: $model.sortOrder) {
+            TableColumn("名称", value: \.name) { item in
+                HStack(spacing: 5) {
+                    ResultImage(item: item).frame(width: 17, height: 17)
+                    MatchedText(value: item.name, query: model.query).lineLimit(1)
+                }.help(item.name)
+            }
+            .width(min: 155, ideal: 300)
+            TableColumn("所在目录", value: \.folder) { item in
+                MatchedText(value: item.folder, query: model.query)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .help(item.folder)
+            }
+            .width(min: 160, ideal: 360)
+            TableColumn("最近访问", sortUsing: KeyPathComparator(\SearchResult.lastAccessDate)) { item in
+                dateCell(item.lastAccessDate)
+            }
+            .width(min: 132, ideal: 158)
+            TableColumn("修改时间", sortUsing: KeyPathComparator(\SearchResult.modificationDate)) { item in
+                dateCell(item.modificationDate)
+            }
+            .width(min: 132, ideal: 158)
+            TableColumn("大小", sortUsing: KeyPathComparator(\SearchResult.sizeBytes)) { item in
+                if let bytes = item.sizeBytes {
+                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        .lineLimit(1)
+                        .help("\(bytes) 字节")
+                } else {
+                    Text("—").foregroundStyle(.secondary)
+                }
+            }
+            .width(min: 68, ideal: 95)
+        } rows: {
+            ForEach(model.results) { item in
+                TableRow(item).itemProvider { NSItemProvider(object: item.url as NSURL) }
+            }
+        }
+        .focused($focus, equals: .table)
+        .onKeyPress(.return) {
+            let items = model.selectedResults(model.selection)
+            guard !items.isEmpty else { return .ignored }
+            for item in items { model.open(item) }
+            return .handled
+        }
+        .onKeyPress(.space) {
+            let items = model.selectedResults(model.selection)
+            guard !items.isEmpty else { return .ignored }
+            model.preview(items)
+            return .handled
+        }
+        .contextMenu(forSelectionType: SearchResult.ID.self) { ids in
+            let items = model.selectedResults(ids)
+            if !items.isEmpty {
+                Button("打开") { for item in items { model.open(item) } }
+                Button("快速预览") { model.preview(items) }
+                Button("在 Finder 中显示") { model.reveal(items) }
+                Button("复制文件") { model.copyFiles(items) }
+                Button("复制路径") { model.copyPaths(items) }
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                Divider()
+                Button(items.count > 1 ? "忽略选中项" : items[0].kind == .directory ? "忽略此文件夹及子目录" : "忽略此文件") {
+                    model.ignore(items)
+                }
+                if items.count == 1, let item = items.first {
+                    Menu("忽略上级文件夹") {
+                        ForEach(model.ancestorFolders(of: item), id: \.self) { path in
+                            Button(path) { model.ignoreFolder(path) }
                         }
-                    } else {
-                        Button("自定义「忽略」文件夹…") { model.chooseIgnoredFolder() }
+                        Divider()
+                        Button("选择自定义文件夹…") { model.chooseIgnoredFolder() }
                     }
-                    Divider()
-                    Button("移到废纸篓", role: .destructive) { model.moveToTrash(items) }
-                        .disabled(model.trashInProgress)
+                } else {
+                    Button("自定义「忽略」文件夹…") { model.chooseIgnoredFolder() }
                 }
-            } primaryAction: { ids in
-                for item in model.selectedResults(ids) { model.open(item) }
+                Divider()
+                Button("移到废纸篓", role: .destructive) { model.moveToTrash(items) }
+                    .disabled(model.trashInProgress)
             }
+        } primaryAction: { ids in
+            for item in model.selectedResults(ids) { model.open(item) }
         }
     }
 
@@ -314,6 +379,13 @@ struct SearchView: View {
             if !model.selection.isEmpty {
                 Text("已选中 \(model.selection.count) 项")
             }
+            if let job = model.job {
+                ProgressView().controlSize(.small)
+                Text(job)
+                Button("停止") { model.cancelJob() }
+            } else if let url = model.exportPath {
+                Button("显示导出文件") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            }
             if !model.pendingIgnoreRules.isEmpty {
                 Text("正在保存忽略规则…")
             }
@@ -338,7 +410,7 @@ struct SearchView: View {
                 Button {
                     model.showingFolders = true
                 } label: {
-                    Label("请查看文件夹状态(隐私与安全性-完全磁盘访问权限-添加everything_mac并打开权限)", systemImage: "exclamationmark.triangle")
+                    Label("目录状态", systemImage: "exclamationmark.triangle")
                 }
                 .buttonStyle(.plain)
                 .help(root.warning ?? "")
@@ -359,7 +431,7 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("索引目录").font(.title2.bold())
             if model.roots.isEmpty {
-                Text("添加本地 APFS 目录以开始索引。")
+                Text("添加本地 APFS 目录，或从索引菜单添加网络共享。")
                     .foregroundStyle(.secondary)
                 Spacer()
             } else {
@@ -385,6 +457,7 @@ struct SearchView: View {
             }
             HStack {
                 Button("添加目录…") { model.chooseFolder() }
+                Button("网络共享…") { model.chooseShare() }
                 Button("索引全部文件") {
                     model.showingFolders = false
                     model.rebuild()

@@ -8,13 +8,16 @@ public struct IndexConfiguration: Codable, Sendable {
     public var maintenanceIntervalSeconds: UInt32
     public var incrementalScanIntervalSeconds: UInt32
 
+    public var folderIntervals: [String: UInt32]
+    public var networkScanIntervalSeconds: UInt32
+
     public static let defaultMaintenanceIntervalSeconds: UInt32 = 300
     public static let defaultIncrementalScanIntervalSeconds: UInt32 = 60
     private static let defaultIgnoredDirectoryNames = ["node_modules", "site-packages", ".venv"]
 
     private enum CodingKeys: String, CodingKey {
         case indexWholeDisk, priorityFolders, ignorePatterns
-        case maintenanceIntervalSeconds, incrementalScanIntervalSeconds
+        case maintenanceIntervalSeconds, incrementalScanIntervalSeconds, folderIntervals, networkScanIntervalSeconds
     }
 
     private enum LegacyKeys: String, CodingKey, CaseIterable {
@@ -31,6 +34,14 @@ public struct IndexConfiguration: Codable, Sendable {
         try Self.validateMaintenanceInterval(maintenanceIntervalSeconds)
         incrementalScanIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .incrementalScanIntervalSeconds)
             ?? Self.defaultIncrementalScanIntervalSeconds
+
+        let intervals = try fields.decodeIfPresent([String: UInt32].self, forKey: .folderIntervals)
+        folderIntervals = intervals ?? ["~/Desktop": 1, "~/Downloads": 1, "~/Documents": 2,
+            "~/Library/Containers/com.tencent.xinWeChat": 5, "~/Library/Containers/com.kingsoft.wpsoffice.mac": 5,
+            "~/Library/Containers/com.kingsoft.wpsoffice.mac.global": 5]
+        try Self.validatePriorityFolders(Array(folderIntervals.keys))
+        networkScanIntervalSeconds = try fields.decodeIfPresent(UInt32.self, forKey: .networkScanIntervalSeconds) ?? 300
+        try Self.validateMaintenanceInterval(networkScanIntervalSeconds)
 
         if let configured = try fields.decodeIfPresent([String].self, forKey: .ignorePatterns) {
             ignorePatterns = configured

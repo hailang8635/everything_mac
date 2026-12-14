@@ -31,7 +31,7 @@ typedef void (*ms_entry_callback)(const char *name, size_t length,
 int ms_validate_path(int fd, const char *path);
 
 int ms_root_info(const char *path, dev_t *device, uint64_t *inode, bool *local_apfs,
-                 char *mount_path, size_t mount_capacity);
+                 char *mount_path, size_t mount_capacity, char *share, size_t share_capacity);
 
 // A nonzero errno invalidates all entries delivered by this call.
 int ms_read_children(const char *path, dev_t device, bool bulk, ms_entry_callback callback,

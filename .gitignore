@@ -8,3 +8,4 @@ dist/
 .idea/modules.xml
 .idea/go.imports.xml
 .idea/everything_mac.iml
+.obsidian/*

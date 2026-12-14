@@ -54,7 +54,7 @@ static int open_directory(const char *path, int *descriptor, struct stat *info) 
 }
 
 int ms_root_info(const char *path, dev_t *device, uint64_t *inode, bool *local_apfs,
-                 char *mount_path, size_t mount_capacity) {
+                 char *mount_path, size_t mount_capacity, char *share, size_t share_capacity) {
     int fd;
     struct stat info;
     int error = open_directory(path, &fd, &info);
@@ -69,6 +69,11 @@ int ms_root_info(const char *path, dev_t *device, uint64_t *inode, bool *local_a
     } else {
         *device = info.st_dev;
         *inode = info.st_ino;
+        if (!(volume.f_flags & MNT_LOCAL) &&
+            (!strcmp(volume.f_fstypename, "smbfs") || !strcmp(volume.f_fstypename, "nfs") ||
+             !strcmp(volume.f_fstypename, "afpfs") || !strcmp(volume.f_fstypename, "webdav"))) {
+            if (strlcpy(share, volume.f_mntfromname, share_capacity) >= share_capacity) error = ENAMETOOLONG;
+        }
         *local_apfs = (volume.f_flags & MNT_LOCAL) != 0 && strcmp(volume.f_fstypename, "apfs") == 0;
     }
     close(fd);

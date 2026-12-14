@@ -153,6 +153,15 @@
   "indexWholeDisk": true,
   "maintenanceIntervalSeconds": 300,
   "incrementalScanIntervalSeconds": 60,
+  "networkScanIntervalSeconds": 300,
+  "folderIntervals": {
+    "~/Desktop": 1,
+    "~/Downloads": 1,
+    "~/Documents": 2,
+    "~/Library/Containers/com.tencent.xinWeChat": 5,
+    "~/Library/Containers/com.kingsoft.wpsoffice.mac": 5,
+    "~/Library/Containers/com.kingsoft.wpsoffice.mac.global": 5
+  },
   "priorityFolders": [
     "~/Desktop",
     "~/Documents",

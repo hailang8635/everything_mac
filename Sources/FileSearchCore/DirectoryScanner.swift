@@ -1,5 +1,6 @@
 import CDirectoryScan
 import Darwin
+import CryptoKit
 import Foundation
 
 struct ScanFailure: LocalizedError {
@@ -17,15 +18,23 @@ struct RootLocation {
     let inode: UInt64
     let mountPath: String
 
-    init(path: String) throws {
+    let shareIdentity: String?
+
+    init(path: String, network: Bool = false) throws {
         var device: dev_t = 0
         var inode: UInt64 = 0
         var localAPFS = false
         var mountPath = [CChar](repeating: 0, count: Int(PATH_MAX))
+        var share = mountPath
         let capacity = mountPath.count
-        let status = ms_root_info(path, &device, &inode, &localAPFS, &mountPath, capacity)
+        let status = ms_root_info(path, &device, &inode, &localAPFS, &mountPath, capacity, &share, capacity)
         guard status == 0 else { throw ScanFailure(path: path, code: status) }
-        guard localAPFS else {
+        if network {
+            guard share[0] != 0 else { throw IndexFailure("未挂载网络共享，或该目录是本地文件夹。") }
+            shareIdentity = "share:" + Data(SHA256.hash(data: Data(String(cString: share).utf8))).base64EncodedString()
+        } else if localAPFS {
+            shareIdentity = nil
+        } else {
             throw IndexFailure("首版支持本机挂载的 APFS 目录。")
         }
 

@@ -32,11 +32,12 @@ struct IndexExclusions {
         exclusionRule(for: path, isDirectory: isDirectory) != nil
     }
 
-    func exclusionRule(for path: String, isDirectory: Bool) -> String? {
+    func exclusionRule(for path: String, isDirectory: Bool, mountedShare: Bool = false) -> String? {
         guard !rules.isEmpty else { return nil }
         var current = path
         var directory = isDirectory
         while !current.isEmpty {
+            if mountedShare && current == "/Volumes" { break }
             let name = directory ? (current as NSString).lastPathComponent : nil
             if let rule = matchingRule(current, directoryName: name), rule.excludes { return rule.source }
             if current == "/" { break }

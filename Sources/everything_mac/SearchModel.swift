@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import FileSearchCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class SearchModel: ObservableObject {
@@ -91,6 +92,24 @@ final class SearchModel: ObservableObject {
     @Published private(set) var trashInProgress = false
     @Published private(set) var pendingIgnoreRules: Set<IndexIgnoreRule> = []
     @Published var errorMessage: String?
+    @Published var queryError: String?
+    var thumbnailAnchor: SearchResult.ID?
+    @Published var thumbnails = false
+    @Published var previewPane = false
+    @Published var editingBookmark: SearchBookmark?
+    @Published var showingDuplicates = false
+    @Published var duplicates: DuplicateReport?
+    @Published var job: String?
+    @Published var exportPath: URL?
+    private var jobToken: SearchCancellation?
+    private static let libraryKey = "SearchLibrary.v1"
+    @Published var library = UserDefaults.standard.data(forKey: SearchModel.libraryKey)
+        .flatMap { try? JSONDecoder().decode(SearchLibrary.self, from: $0) } ?? SearchLibrary() {
+        didSet {
+            do { UserDefaults.standard.set(try JSONEncoder().encode(library), forKey: Self.libraryKey) }
+            catch { errorMessage = error.localizedDescription }
+        }
+    }
 
     private var ready = false
     private var starting = false
@@ -207,6 +226,8 @@ final class SearchModel: ObservableObject {
                                   ignorePatterns: config.ignorePatterns,
                                   maintenanceIntervalSeconds: config.maintenanceIntervalSeconds,
                                   incrementalScanIntervalSeconds: config.incrementalScanIntervalSeconds,
+                                  folderIntervals: config.folderIntervals,
+                                  networkScanIntervalSeconds: config.networkScanIntervalSeconds,
                                   includeAutomaticDiskRoots: !commonFoldersOnly)
             ready = true
             refresh()
@@ -416,6 +437,13 @@ final class SearchModel: ObservableObject {
         }
     }
 
+    func chooseShare() {
+        presentFolderPicker(title: "选择 Finder 中已挂载的网络共享目录", prompt: "添加网络目录") { url in
+            await self.start()
+            await self.changeIndex { try await self.index.addNetworkRoot(url) }
+        }
+    }
+
     func chooseIgnoredFolder() {
         presentFolderPicker(title: "选择要忽略的文件夹", prompt: "忽略文件夹") { url in
             self.ignoreFolder(url.path)
@@ -541,6 +569,7 @@ final class SearchModel: ObservableObject {
         pageCursor = nil
         if hasMore { hasMore = false }
         if newQuery {
+            queryError = nil
             if !results.isEmpty { results = [] }
             if !selection.isEmpty { selection.removeAll() }
         }
@@ -576,20 +605,7 @@ final class SearchModel: ObservableObject {
         cancellation?.cancel()
         let token = SearchCancellation()
         cancellation = token
-        let text = query
-        let includeHidden = showHidden
-        let matchContents = searchContents
-        let priorityFoldersWhenEmpty = searchScope == .automatic ? priorityFolders : nil
-        let filter = SearchFilter(folders: searchScope == .priority ? priorityFolders : nil, extensions: fileType.extensions)
-        let primary = sortOrder.first
-        let field: SearchOrdering.Field
-        switch primary?.keyPath {
-        case \SearchResult.sizeBytes: field = .size
-        case \SearchResult.modificationDate: field = .modified
-        case \SearchResult.lastAccessDate: field = .accessed
-        default: field = .name
-        }
-        let ordering = primary.map { SearchOrdering(field: field, ascending: $0.order == .forward) } ?? .recentFirst
+        let request = currentRequest
         let index = index
         let targetCount = inBackground ? max(200, results.count) : 200
         if !inBackground && !searching { searching = true }
@@ -608,9 +624,9 @@ final class SearchModel: ObservableObject {
                     var seen: Set<SearchResult.ID> = []
                     var next = cursor
                     repeat {
-                        let page = try index.search(text, showHidden: includeHidden, searchContents: matchContents,
-                                                    priorityFoldersWhenEmpty: priorityFoldersWhenEmpty, filter: filter,
-                                                    ordering: ordering,
+                        let page = try index.search(request.text, showHidden: request.showHidden, searchContents: request.searchContents,
+                                                    priorityFoldersWhenEmpty: request.priorityFoldersWhenEmpty, filter: request.filter,
+                                                    ordering: request.ordering,
                                                     after: next, limit: targetCount - entries.count, cancellation: token)
                         entries.append(contentsOf: page.results.filter { seen.insert($0.id).inserted })
                         next = page.next
@@ -618,6 +634,7 @@ final class SearchModel: ObservableObject {
                     return (results: entries, next: next)
                 }.value
                 guard !Task.isCancelled, let self else { return }
+                queryError = nil
                 let visible = withoutPendingIgnores(page.results)
                 if cursor == nil {
                     if results != visible {
@@ -634,7 +651,8 @@ final class SearchModel: ObservableObject {
                 if hasMore != (page.next != nil) { hasMore = page.next != nil }
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                errorMessage = error.localizedDescription
+                if error is IndexFailure { queryError = error.localizedDescription }
+                else { errorMessage = error.localizedDescription }
             }
         }
     }
@@ -645,6 +663,7 @@ final class SearchModel: ObservableObject {
 
     func open(_ result: SearchResult?) {
         guard let result else { return }
+        remember()
         if NSWorkspace.shared.open(result.url) {
             let openedAt = Date()
             Task { await changeIndex { try await index.recordOpen(result.id, at: openedAt) } }
@@ -699,6 +718,109 @@ final class SearchModel: ObservableObject {
                     self.errorMessage = error.map { summary + "\n" + $0.localizedDescription } ?? summary
                 }
             }
+        }
+    }
+}
+
+extension SearchModel {
+    var currentRequest: SearchRequest {
+        let field: SearchOrdering.Field
+        switch sortOrder.first?.keyPath {
+        case \SearchResult.folder: field = .path
+        case \SearchResult.sizeBytes: field = .size
+        case \SearchResult.modificationDate: field = .modified
+        case \SearchResult.lastAccessDate: field = .accessed
+        default: field = .name
+        }
+        let filter = SearchFilter(folders: searchScope == .priority ? priorityFolders : nil, extensions: fileType.extensions)
+        return SearchRequest(text: query, showHidden: showHidden, searchContents: searchContents,
+            priorityFoldersWhenEmpty: searchScope == .automatic ? priorityFolders : nil, filter: filter,
+            ordering: .init(field: field, ascending: sortOrder.first?.order == .forward))
+    }
+
+    var savedSearch: SavedSearch {
+        let order = currentRequest.ordering
+        return SavedSearch(text: query, scope: searchScope.rawValue, fileType: fileType.rawValue, hidden: showHidden,
+                           contents: searchContents, field: order.field, ascending: order.ascending)
+    }
+
+    func restoreSearch(_ value: SavedSearch) {
+        searchScope = Scope(rawValue: value.scope) ?? .automatic
+        fileType = FileType(rawValue: value.fileType) ?? .all
+        showHidden = value.hidden
+        searchContents = value.contents
+        let order: SortOrder = value.ascending ? .forward : .reverse
+        switch value.field {
+        case .name: sortOrder = [.init(\SearchResult.name, order: order)]
+        case .path: sortOrder = [.init(\SearchResult.folder, order: order)]
+        case .modified: sortOrder = [.init(\SearchResult.modificationDate, order: order)]
+        case .accessed: sortOrder = [.init(\SearchResult.lastAccessDate, order: order)]
+        case .size: sortOrder = [.init(\SearchResult.sizeBytes, order: order)]
+        }
+        query = value.text
+    }
+
+    func remember() {
+        if queryError == nil && library.historyEnabled { library.record(savedSearch) }
+    }
+
+    func copyFiles(_ items: [SearchResult]) {
+        guard !items.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects(items.map { $0.url as NSURL })
+    }
+
+    func cancelJob() { jobToken?.cancel() }
+
+    func findDuplicates() {
+        guard job == nil else { return }
+        let token = SearchCancellation()
+        let request = currentRequest
+        let index = index
+        remember()
+        jobToken = token
+        duplicates = nil
+        job = "正在查找重复文件"
+        showingDuplicates = true
+        Task {
+            defer { job = nil; jobToken = nil }
+            do {
+                duplicates = try await Task.detached(priority: .utility) {
+                    var items = [SearchResult]()
+                    try index.enumerate(request, cancellation: token) { item in
+                        if item.kind == .file { items.append(item) }
+                    }
+                    return try DuplicateFinder.find(items, cancellation: token)
+                }.value
+            } catch {
+                showingDuplicates = false
+                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
+    func exportResults(_ format: OutputFormat, selected: Bool) {
+        guard job == nil else { return }
+        let items = selected ? selectedResults(selection) : nil
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "搜索结果." + format.rawValue
+        panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue) ?? .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let token = SearchCancellation()
+        let request = currentRequest
+        let index = index
+        remember()
+        exportPath = nil
+        jobToken = token
+        job = "正在导出"
+        Task {
+            defer { job = nil; jobToken = nil }
+            do {
+                try await Task.detached(priority: .utility) {
+                    try index.export(request, selected: items, to: url, format: format, cancellation: token)
+                }.value
+                exportPath = url
+            } catch is CancellationError {} catch { errorMessage = error.localizedDescription }
         }
     }
 }
